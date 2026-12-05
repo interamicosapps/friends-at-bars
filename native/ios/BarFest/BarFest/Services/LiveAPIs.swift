@@ -160,6 +160,30 @@ enum ChatService {
             "p_post_id": postId.uuidString,
         ])
     }
+
+    struct ChatBlockRow: Decodable, Identifiable, Hashable {
+        let block_id: UUID
+        let sample_text: String?
+        let created_at: String
+
+        var id: UUID { block_id }
+    }
+
+    static func listMyBlocks() async throws -> [ChatBlockRow] {
+        try await SupabaseClient.shared.rpcJSON(
+            "list_my_blocks",
+            params: [
+                "p_viewer_id": AnonymousIdentity.userId(),
+            ]
+        )
+    }
+
+    static func unblock(blockId: UUID) async throws {
+        try await SupabaseClient.shared.rpcVoid("unblock_author", params: [
+            "p_viewer_id": AnonymousIdentity.userId(),
+            "p_block_id": blockId.uuidString,
+        ])
+    }
 }
 
 enum LiveLocationService {

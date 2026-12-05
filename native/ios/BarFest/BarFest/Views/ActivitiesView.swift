@@ -28,9 +28,14 @@ struct ActivitiesView: View {
     private var isSearching: Bool { !searchQuery.isEmpty }
 
     private var priorityDeals: [CatalogListing] {
-        appModel.scopedListings
+        let day = DayFilter.barNightToday.rawValue
+        return appModel.scopedListings
             .filter { $0.priority > 0 }
-            .sorted { $0.priority < $1.priority }
+            .filter { $0.days_of_week.isEmpty || $0.days_of_week.contains(day) }
+            .sorted { lhs, rhs in
+                if lhs.priority != rhs.priority { return lhs.priority < rhs.priority }
+                return lhs.venue_name < rhs.venue_name
+            }
     }
 
     /// Default: locations with live attendance only. While searching: include zero-attendance matches.
@@ -686,14 +691,20 @@ struct ActivitiesView: View {
 
     /// Deals/events for this venue that apply today (empty `days_of_week` = any day).
     private func todaysListings(for venue: CatalogVenue) -> [CatalogListing] {
-        let day = DayFilter.today.rawValue
+        let day = DayFilter.barNightToday.rawValue
         return appModel.listings
             .filter { listing in
                 listing.venue_name.caseInsensitiveCompare(venue.name) == .orderedSame
                     && (listing.days_of_week.isEmpty || listing.days_of_week.contains(day))
             }
             .sorted { lhs, rhs in
-                if lhs.priority != rhs.priority { return lhs.priority > rhs.priority }
+                let lhsPrioritized = lhs.priority > 0
+                let rhsPrioritized = rhs.priority > 0
+                if lhsPrioritized != rhsPrioritized { return lhsPrioritized }
+                if lhsPrioritized, rhsPrioritized {
+                    if lhs.priority != rhs.priority { return lhs.priority < rhs.priority }
+                    return lhs.title < rhs.title
+                }
                 return lhs.title < rhs.title
             }
     }

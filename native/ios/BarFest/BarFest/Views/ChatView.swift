@@ -26,6 +26,8 @@ struct ChatView: View {
     @State private var showChatRules = false
     @State private var pendingSendAfterRules = false
     @State private var reportThanks = false
+    @State private var showBlockedUsers = false
+    @State private var pendingBlockPostId: UUID?
 
     private var useLocal: Bool { testMode.uiEnabled && testMode.useMockCheckIns }
     private var remaining: Int { AppConfig.maxChatChars - draft.count }
@@ -316,7 +318,7 @@ struct ChatView: View {
             }
             .navigationTitle("")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar(needLocationGate || useLocal ? .automatic : .hidden, for: .navigationBar)
+            .toolbar(needLocationGate ? .hidden : .automatic, for: .navigationBar)
             .toolbar {
                 if !needLocationGate && useLocal {
                     ToolbarItem(placement: .topBarLeading) {
@@ -329,25 +331,29 @@ struct ChatView: View {
                             .buttonStyle(.plain)
                             .accessibilityLabel("Change chat icon")
 
-                            if useLocal {
-                                Button {
-                                    avatarPickerTarget = .otherUser
-                                } label: {
-                                    ChatAvatarBadge(selection: avatarStore.otherSelection, size: 32)
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel("Change other user chat icon")
+                            Button {
+                                avatarPickerTarget = .otherUser
+                            } label: {
+                                ChatAvatarBadge(selection: avatarStore.otherSelection, size: 32)
                             }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Change other user chat icon")
                         }
                     }
-                    if useLocal {
-                        ToolbarItem(placement: .topBarTrailing) {
-                            Button("Clear local") {
-                                localChat.clearAll()
-                                exitSelectMode()
-                            }
-                            .font(.caption)
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("Clear local") {
+                            localChat.clearAll()
+                            exitSelectMode()
                         }
+                        .font(.caption)
+                    }
+                }
+                if !needLocationGate && !useLocal {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("Blocked users") {
+                            showBlockedUsers = true
+                        }
+                        .font(.caption)
                     }
                 }
             }
@@ -373,6 +379,25 @@ struct ChatView: View {
             .alert("Thanks — we'll review it.", isPresented: $reportThanks) {
                 Button("OK", role: .cancel) {}
             }
+            .alert(
+                "Block this user?",
+                isPresented: Binding(
+                    get: { pendingBlockPostId != nil },
+                    set: { if !$0 { pendingBlockPostId = nil } }
+                )
+            ) {
+                Button("Cancel", role: .cancel) { pendingBlockPostId = nil }
+                Button("Block", role: .destructive) {
+                    if let id = pendingBlockPostId {
+                        pendingBlockPostId = nil
+                        Task { await blockAuthor(postId: id) }
+                    }
+                }
+            } message: {
+                Text(
+                    "You won't see their posts or replies. You can unblock them in Blocked users."
+                )
+            }
             .navigationDestination(item: $openThreadId) { id in
                 ChatThreadView(
                     parentId: id,
@@ -380,8 +405,16 @@ struct ChatView: View {
                     initiallyShowSoftHidden: selectMode && useLocal && showSoftHidden
                 )
             }
+            .navigationDestination(isPresented: $showBlockedUsers) {
+                BlockedUsersView()
+            }
             .onChange(of: openThreadId) { _, id in
                 if id == nil {
+                    Task { await load() }
+                }
+            }
+            .onChange(of: showBlockedUsers) { _, open in
+                if !open {
                     Task { await load() }
                 }
             }
@@ -584,7 +617,7 @@ struct ChatView: View {
                     .tint(.orange)
                     if !useLocal {
                         Button {
-                            Task { await blockAuthor(postId: post.id) }
+                            pendingBlockPostId = post.id
                         } label: {
                             Label("Block this user", systemImage: "hand.raised")
                         }

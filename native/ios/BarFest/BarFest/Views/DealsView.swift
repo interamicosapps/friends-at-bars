@@ -3,7 +3,7 @@ import SwiftUI
 struct DealsView: View {
     @EnvironmentObject private var appModel: AppModel
     @Binding var searchFocusedForChrome: Bool
-    @State private var dayFilter: DayFilter = .today
+    @State private var dayFilter: DayFilter = .barNightToday
     @State private var areaFilter: String?
     @State private var venueSearch = ""
     @FocusState private var searchFocused: Bool
@@ -42,7 +42,13 @@ struct DealsView: View {
                 return true
             }
             .sorted { lhs, rhs in
-                if lhs.priority != rhs.priority { return lhs.priority > rhs.priority }
+                let lhsPrioritized = lhs.priority > 0
+                let rhsPrioritized = rhs.priority > 0
+                if lhsPrioritized != rhsPrioritized { return lhsPrioritized }
+                if lhsPrioritized, rhsPrioritized {
+                    if lhs.priority != rhs.priority { return lhs.priority < rhs.priority }
+                    return lhs.venue_name < rhs.venue_name
+                }
                 return lhs.venue_name < rhs.venue_name
             }
     }

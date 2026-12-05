@@ -58,12 +58,18 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
     private var stickyVenue: String?
     private var dwellVenue: String?
     private var dwellFixCount = 0
+    /// Timestamp of the fix that opened the current dwell window (for watchdog reprocess).
+    private var dwellAnchorLocationTimestamp: Date?
+    /// True after distanceFilter was opened for the current dwell; used to log once.
+    private var dwellFastFollowEnabled = false
     private var exitCandidateVenue: String?
     private var exitCandidateSinceMs: TimeInterval = 0
     private var lastKnownLocation: CLLocation?
     private var lastGpsCallbackAtMs: TimeInterval = 0
     private var gpsCallbackCount = 0
     private var highAccuracyMode = false
+    /// Always + background + far from every venue: continuous GPS off; significant/region/visits stay on.
+    private var continuousUpdatesPaused = false
     private var watchdogTimer: DispatchSourceTimer?
     private var stickyHeartbeatTimer: DispatchSourceTimer?
     private var monitoredVenueNames: Set<String> = []
@@ -267,6 +273,7 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
         }
         applyAccuracyMode(high: stickyVenue != nil)
         if !isRunning {
+            continuousUpdatesPaused = false
             manager.startUpdatingLocation()
             startWatchdog()
             startStickyHeartbeatTimer()
@@ -313,6 +320,7 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
         stopWatchdog()
         stopStickyHeartbeatTimer()
         UserDefaults.standard.set(false, forKey: Keys.trackingEnabled)
+        continuousUpdatesPaused = false
         manager.stopUpdatingLocation()
         manager.stopMonitoringSignificantLocationChanges()
         manager.stopMonitoringVisits()
@@ -486,11 +494,80 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
         logPresence("accuracy mode=\(high ? "near/high" : "far/coarse")")
     }
 
+    /// Restores the distance filter that matches `highAccuracyMode` (10 m high / 40 m coarse).
+    private func restoreDistanceFilterForAccuracyMode() {
+        let high = onEngineQueue { highAccuracyMode }
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.manager.distanceFilter = high ? 10 : 40
+        }
+    }
+
+    /// Open the distance filter so dwell can finish without the user moving.
+    private func enableDwellFastFollow(venue: String) {
+        let shouldLog: Bool = onEngineQueue {
+            if dwellFastFollowEnabled { return false }
+            dwellFastFollowEnabled = true
+            return true
+        }
+        DispatchQueue.main.async { [weak self] in
+            self?.manager.distanceFilter = kCLDistanceFilterNone
+        }
+        if shouldLog {
+            logPresence("dwell fast-follow on \(venue)")
+        }
+    }
+
     private func updateAccuracyForDistance(_ distance: Double?) {
         let near =
             stickyVenue != nil
             || (distance.map { $0 < approachRadiusM } ?? false)
         applyAccuracyMode(high: near)
+    }
+
+    /// Always mode only: drop continuous GPS when backgrounded far from every venue center.
+    private func evaluateContinuousUpdates(nearestCenterDistance: Double, source: String) {
+        guard isRunning else { return }
+        guard manager.authorizationStatus == .authorizedAlways else { return }
+
+        let shouldPause =
+            !appIsActive
+            && stickyVenue == nil
+            && nearestCenterDistance > approachRadiusM
+
+        if shouldPause {
+            pauseContinuousUpdatesIfNeeded(nearestCenterDistance: nearestCenterDistance, source: source)
+        } else if continuousUpdatesPaused {
+            let reason: String
+            if appIsActive {
+                reason = "app-active"
+            } else if stickyVenue != nil {
+                reason = "sticky"
+            } else {
+                reason = "nearby[\(source)] \(Int(nearestCenterDistance))m"
+            }
+            resumeContinuousUpdates(reason: reason)
+        }
+    }
+
+    private func pauseContinuousUpdatesIfNeeded(nearestCenterDistance: Double, source: String) {
+        guard !continuousUpdatesPaused else { return }
+        continuousUpdatesPaused = true
+        DispatchQueue.main.async { [weak self] in
+            self?.manager.stopUpdatingLocation()
+        }
+        logPresence(
+            "continuous GPS pause — far background nearest=\(Int(nearestCenterDistance))m approach=\(Int(approachRadiusM))m [\(source)]"
+        )
+    }
+
+    private func resumeContinuousUpdates(reason: String) {
+        guard continuousUpdatesPaused else { return }
+        continuousUpdatesPaused = false
+        DispatchQueue.main.async { [weak self] in
+            self?.manager.startUpdatingLocation()
+        }
+        logPresence("continuous GPS resume — \(reason)")
     }
 
     // MARK: - Watchdog + sticky heartbeat
@@ -503,8 +580,24 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
             guard let self, self.isRunning else { return }
             let now = Date().timeIntervalSince1970 * 1000
             let lastGps = self.lastGpsCallbackAtMs
-            if lastGps == 0 || now - lastGps >= 60_000 {
+            if !self.continuousUpdatesPaused,
+               lastGps == 0 || now - lastGps >= 60_000 {
                 DispatchQueue.main.async { self.manager.requestLocation() }
+            }
+            let dwellRetry: CLLocation? = self.onEngineQueue {
+                guard dwellVenue != nil,
+                      dwellFixCount >= 1,
+                      dwellFixCount < AppConfig.presenceDwellFixCount,
+                      let last = lastKnownLocation,
+                      let anchor = dwellAnchorLocationTimestamp,
+                      last.timestamp > anchor,
+                      now - lastProcessTime >= Double(pollIntervalMs)
+                else { return nil }
+                lastProcessTime = now
+                return last
+            }
+            if let loc = dwellRetry {
+                self.processLocation(loc, force: false, source: "dwell-watchdog")
             }
             self.evaluateStickyTimers(source: "watchdog")
         }
@@ -666,6 +759,7 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
         if !isRunning, manager.authorizationStatus == .authorizedAlways {
             try? startTracking()
         }
+        resumeContinuousUpdates(reason: "region-enter:\(name)")
         onEngineQueue { lastProcessTime = 0 }
         if let last = onEngineQueue({ lastKnownLocation }) {
             processLocation(last, force: true, source: "approach-enter:\(name)")
@@ -738,6 +832,7 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
         }
 
         updateAccuracyForDistance(nearest.centerDistance)
+        evaluateContinuousUpdates(nearestCenterDistance: nearest.centerDistance, source: source)
 
         let accuracyUsableForExit =
             accuracy > 0 && accuracy <= AppConfig.presenceMaxAccuracyForExitMeters
@@ -750,10 +845,13 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
         if let present = insidePolygon.first {
             clearExitCandidate()
             leftPolygonPendingExit = false
+            let fixTimestamp = location.timestamp
             let dwellState = onEngineQueue { () -> (ready: Bool, count: Int) in
                 if dwellVenue != present.name {
                     dwellVenue = present.name
                     dwellFixCount = 1
+                    dwellAnchorLocationTimestamp = fixTimestamp
+                    dwellFastFollowEnabled = false
                 } else {
                     dwellFixCount += 1
                 }
@@ -763,8 +861,17 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
                 logPresence(
                     "dwell \(dwellState.count)/\(AppConfig.presenceDwellFixCount) \(present.name) edge=\(Int(present.edgeDistance))m +/-\(Int(accuracy))m [\(source)]"
                 )
+                if dwellState.count >= 1 {
+                    enableDwellFastFollow(venue: present.name)
+                }
                 return
             }
+
+            onEngineQueue {
+                dwellFastFollowEnabled = false
+                dwellAnchorLocationTimestamp = nil
+            }
+            restoreDistanceFilterForAccuracyMode()
 
             noteDetectInside(name: present.name, candidates: insidePolygon.count)
             publishConfirmedInside(insidePolygon.map(\.name))
@@ -1008,7 +1115,10 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
         onEngineQueue {
             dwellVenue = nil
             dwellFixCount = 0
+            dwellAnchorLocationTimestamp = nil
+            dwellFastFollowEnabled = false
         }
+        restoreDistanceFilterForAccuracyMode()
     }
 
     private func shouldUpsert(venue: String, force: Bool) -> (write: Bool, changed: Bool) {
@@ -1095,9 +1205,21 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
     /// Foreground holds the dwell write so the in-app question can decide the count.
     func setAppIsActive(_ active: Bool) {
         let becameInactive = appIsActive && !active
+        let becameActive = !appIsActive && active
         appIsActive = active
         if becameInactive {
             releaseHeldWrite(source: "background")
+            if let last = onEngineQueue({ lastKnownLocation }) {
+                let scored = scoreVenues(
+                    latitude: last.coordinate.latitude,
+                    longitude: last.coordinate.longitude
+                )
+                let nearest = scored.first?.centerDistance ?? .greatestFiniteMagnitude
+                evaluateContinuousUpdates(nearestCenterDistance: nearest, source: "background")
+            }
+        }
+        if becameActive {
+            resumeContinuousUpdates(reason: "app-active")
         }
     }
 

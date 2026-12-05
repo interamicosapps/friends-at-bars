@@ -50,6 +50,7 @@ struct GamesHubView: View {
         }
     }
 
+    /// Last-resort when network and cache are both empty. Switch Search only.
     private static let fallbackGames: [CatalogGame] = [
         CatalogGame(
             gameKey: "switch-search",
@@ -58,30 +59,6 @@ struct GamesHubView: View {
             enabledInTest: true,
             enabledInProduction: true,
             hasDetails: true
-        ),
-        CatalogGame(
-            gameKey: "ride-the-bus",
-            title: "Ride The Bus (beta)",
-            sortOrder: 20,
-            enabledInTest: true,
-            enabledInProduction: true,
-            hasDetails: false
-        ),
-        CatalogGame(
-            gameKey: "boozed",
-            title: "Boozed (beta)",
-            sortOrder: 30,
-            enabledInTest: true,
-            enabledInProduction: true,
-            hasDetails: false
-        ),
-        CatalogGame(
-            gameKey: "mega-toe",
-            title: "Megatoe",
-            sortOrder: 40,
-            enabledInTest: true,
-            enabledInProduction: false,
-            hasDetails: false
         ),
     ]
 

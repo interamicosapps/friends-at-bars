@@ -775,7 +775,7 @@ struct MapScreen: View {
     }
 
     private func todaysDeals(for venue: CatalogVenue) -> [CatalogListing] {
-        let day = DayFilter.today.rawValue
+        let day = DayFilter.barNightToday.rawValue
         return appModel.listings
             .filter { listing in
                 listing.venue_name.caseInsensitiveCompare(venue.name) == .orderedSame
@@ -783,7 +783,13 @@ struct MapScreen: View {
                     && (listing.days_of_week.isEmpty || listing.days_of_week.contains(day))
             }
             .sorted { lhs, rhs in
-                if lhs.priority != rhs.priority { return lhs.priority > rhs.priority }
+                let lhsPrioritized = lhs.priority > 0
+                let rhsPrioritized = rhs.priority > 0
+                if lhsPrioritized != rhsPrioritized { return lhsPrioritized }
+                if lhsPrioritized, rhsPrioritized {
+                    if lhs.priority != rhs.priority { return lhs.priority < rhs.priority }
+                    return lhs.title < rhs.title
+                }
                 return lhs.title < rhs.title
             }
     }

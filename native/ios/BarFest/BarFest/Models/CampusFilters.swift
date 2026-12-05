@@ -74,4 +74,13 @@ enum DayFilter: Int, CaseIterable, Identifiable {
         let weekday = Calendar.current.component(.weekday, from: Date()) // 1=Sun … 7=Sat
         return DayFilter(rawValue: weekday - 1) ?? .all
     }
+
+    /// Nightlife "today": weekday of (now − 4 hours) in America/New_York (0=Sun … 6=Sat).
+    static var barNightToday: DayFilter {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "America/New_York") ?? .current
+        let shifted = Date().addingTimeInterval(-4 * 60 * 60)
+        let weekday = calendar.component(.weekday, from: shifted) // 1=Sun … 7=Sat
+        return DayFilter(rawValue: weekday - 1) ?? .all
+    }
 }

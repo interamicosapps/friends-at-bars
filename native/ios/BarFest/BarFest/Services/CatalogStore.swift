@@ -29,6 +29,8 @@ actor CatalogStore {
         var listings: [CatalogListing]
         var geographies: [CatalogGeography]
         var areas: [CatalogArea]
+        /// Optional so older cache files without games still decode.
+        var games: [CatalogGame]?
     }
 
     func refresh(includeTest: Bool = false) async throws {
@@ -116,6 +118,9 @@ actor CatalogStore {
             listings = bundle.listings
             geographies = bundle.geographies
             areas = bundle.areas
+            if games.isEmpty {
+                games = bundle.games ?? []
+            }
             return
         }
         if let data = try? Data(contentsOf: legacyVenueCacheURL) {
@@ -128,7 +133,8 @@ actor CatalogStore {
             venues: venues,
             listings: listings,
             geographies: geographies,
-            areas: areas
+            areas: areas,
+            games: games
         )
         let data = try JSONEncoder().encode(bundle)
         try data.write(to: cacheURL, options: .atomic)
@@ -174,6 +180,9 @@ actor CatalogStore {
                 ]
             )
             games = rows
+            if !venues.isEmpty {
+                try? saveCache()
+            }
             return true
         } catch {
             await MainActor.run {

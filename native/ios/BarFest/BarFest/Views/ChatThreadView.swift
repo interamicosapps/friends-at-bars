@@ -23,6 +23,7 @@ struct ChatThreadView: View {
     @State private var showChatRules = false
     @State private var pendingSendAfterRules = false
     @State private var reportThanks = false
+    @State private var pendingBlockPostId: UUID?
     @FocusState private var composerFocused: Bool
 
     init(
@@ -131,6 +132,25 @@ struct ChatThreadView: View {
         }
         .alert("Thanks — we'll review it.", isPresented: $reportThanks) {
             Button("OK", role: .cancel) {}
+        }
+        .alert(
+            "Block this user?",
+            isPresented: Binding(
+                get: { pendingBlockPostId != nil },
+                set: { if !$0 { pendingBlockPostId = nil } }
+            )
+        ) {
+            Button("Cancel", role: .cancel) { pendingBlockPostId = nil }
+            Button("Block", role: .destructive) {
+                if let id = pendingBlockPostId {
+                    pendingBlockPostId = nil
+                    Task { await blockAuthor(postId: id) }
+                }
+            }
+        } message: {
+            Text(
+                "You won't see their posts or replies. You can unblock them in Blocked users."
+            )
         }
     }
 
@@ -291,7 +311,7 @@ struct ChatThreadView: View {
                     .tint(.orange)
                     if !useLocal {
                         Button {
-                            Task { await blockAuthor(postId: post.id) }
+                            pendingBlockPostId = post.id
                         } label: {
                             Label("Block this user", systemImage: "hand.raised")
                         }
