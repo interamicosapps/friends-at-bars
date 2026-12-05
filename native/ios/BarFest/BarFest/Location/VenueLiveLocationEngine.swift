@@ -585,15 +585,15 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
                 DispatchQueue.main.async { self.manager.requestLocation() }
             }
             let dwellRetry: CLLocation? = self.onEngineQueue {
-                guard dwellVenue != nil,
-                      dwellFixCount >= 1,
-                      dwellFixCount < AppConfig.presenceDwellFixCount,
-                      let last = lastKnownLocation,
-                      let anchor = dwellAnchorLocationTimestamp,
+                guard self.dwellVenue != nil,
+                      self.dwellFixCount >= 1,
+                      self.dwellFixCount < AppConfig.presenceDwellFixCount,
+                      let last = self.lastKnownLocation,
+                      let anchor = self.dwellAnchorLocationTimestamp,
                       last.timestamp > anchor,
-                      now - lastProcessTime >= Double(pollIntervalMs)
+                      now - self.lastProcessTime >= Double(self.pollIntervalMs)
                 else { return nil }
-                lastProcessTime = now
+                self.lastProcessTime = now
                 return last
             }
             if let loc = dwellRetry {
