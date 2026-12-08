@@ -28,7 +28,7 @@ struct DiagnosticEntry: Identifiable, Equatable {
 final class DiagnosticLog: ObservableObject {
     static let shared = DiagnosticLog()
 
-    private let maxEntries = 400
+    private let maxEntries = 2000
     @Published private(set) var entries: [DiagnosticEntry] = []
 
     private init() {}

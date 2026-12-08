@@ -160,6 +160,7 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
                 anonKey: supabaseAnonKey
             )
         }
+        ShadowPresenceLab.shared.updateVenues(venues)
 
         logPresence(
             "config venues=\(venues.count) footprintHalf=\(Int(AppConfig.venueFootprintDefaultHalfMeters))m buffer=\(Int(exitRadiusM))m exitWait=\(Int(AppConfig.presenceExitConfirmSeconds))s approach=\(Int(approachRadiusM))m dwell=\(AppConfig.presenceDwellFixCount) sticky=\(stickyVenue ?? "nil")"
@@ -270,6 +271,7 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
             manager.stopMonitoringSignificantLocationChanges()
             manager.stopMonitoringVisits()
             clearMonitoredRegions(reason: "while-using")
+            ShadowPresenceLab.shared.noteNoRegionsWhenInUse()
         }
         applyAccuracyMode(high: stickyVenue != nil)
         if !isRunning {
@@ -716,6 +718,7 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
 
     func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
         guard let location = locations.last else { return }
+        ShadowPresenceLab.shared.ingest(location)
 
         if !isRunning,
            UserDefaults.standard.bool(forKey: Keys.trackingEnabled),
@@ -754,6 +757,7 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
 
     func locationManager(_ manager: CLLocationManager, didEnterRegion region: CLRegion) {
         let name = venueName(fromRegionId: region.identifier) ?? region.identifier
+        ShadowPresenceLab.shared.recordIOS(kind: "region", event: "ENTER", venue: name)
         logPresence("approach ENTER \(name)")
         applyAccuracyMode(high: true)
         if !isRunning, manager.authorizationStatus == .authorizedAlways {
@@ -769,6 +773,7 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
 
     func locationManager(_ manager: CLLocationManager, didExitRegion region: CLRegion) {
         let name = venueName(fromRegionId: region.identifier) ?? region.identifier
+        ShadowPresenceLab.shared.recordIOS(kind: "region", event: "EXIT", venue: name)
         logPresence("approach EXIT \(name)")
         // Left the 400m approach fence of the sticky venue — past hard-clear; drop immediately.
         if stickyVenue == name {
@@ -787,6 +792,7 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
     }
 
     func locationManager(_ manager: CLLocationManager, didVisit visit: CLVisit) {
+        ShadowPresenceLab.shared.recordIOSVisit(visit)
         logPresence(
             String(
                 format: "visit wake +/-%.0fm @ %.5f,%.5f",
@@ -1172,6 +1178,7 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
 
     private func completeExit(source: String) {
         let venue = stickyVenue ?? exitCandidateVenue ?? "?"
+        ShadowPresenceLab.shared.recordLive(event: "EXIT", venue: venue)
         logPresence("exit confirmed \(venue) [\(source)] - deactivating")
         onEngineQueue {
             detectInsideAtMsByVenue.removeAll()
@@ -1239,6 +1246,7 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
             dismissedVenues.remove(venue)
             acceptedVenues.insert(venue)
         }
+        ShadowPresenceLab.shared.markTruth(.inside, venue: venue, source: "prompt-yes")
         logPresence("presence accepted \(venue)")
         writeVenueNow(venue, source: "confirm-yes", force: true)
     }
@@ -1362,6 +1370,7 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
         }
         if shouldLog {
             logPresence("detect inside \(name) candidates=\(candidates)")
+            ShadowPresenceLab.shared.recordLive(event: "ENTER", venue: name)
         }
     }
 
