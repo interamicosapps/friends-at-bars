@@ -61,6 +61,8 @@ final class ShadowPresenceLab: ObservableObject {
     /// detectorId|venue → last ENTER / EXIT times (for snapshots + deltas).
     private var lastEnterAt: [String: Date] = [:]
     private var lastExitAt: [String: Date] = [:]
+    /// detectorId|venue → last ENTER was flagged FALSE ENTER.
+    private var lastEnterWasFalse: [String: Bool] = [:]
 
     private var liveInsideVenue: String?
     private var fInsideVenue: String?
@@ -102,6 +104,7 @@ final class ShadowPresenceLab: ObservableObject {
         guard DevTestMode.isUIEnabled else { return }
         queue.async { [weak self] in
             guard let self else { return }
+            if Date().timeIntervalSince(location.timestamp) > 30 { return }
             self.ensureTimer()
             self.lastLocation = location
             let scored = self.scoreVenues(
@@ -113,6 +116,15 @@ final class ShadowPresenceLab: ObservableObject {
             self.maybeLogRaw(location: location, scored: scored)
             self.runDetectors(location: location, scored: scored, allowTimeOnly: false)
             self.checkMissed(now: Date())
+        }
+    }
+
+    /// Engine feed events (doorstep on/off, etc.) into the shadow log filter.
+    func noteFeed(_ message: String) {
+        guard DevTestMode.isUIEnabled else { return }
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.log("FEED \(message)")
         }
     }
 
@@ -219,6 +231,7 @@ final class ShadowPresenceLab: ObservableObject {
             self.missedLogged.removeAll()
             self.lastEnterAt.removeAll()
             self.lastExitAt.removeAll()
+            self.lastEnterWasFalse.removeAll()
             self.liveInsideVenue = nil
             self.fInsideVenue = nil
             self.loggedNoRegionsWhenInUse = false
@@ -665,6 +678,7 @@ final class ShadowPresenceLab: ObservableObject {
         let key = self.eventKey(detector: detector, venue: venue)
         if event == "ENTER" {
             self.lastEnterAt[key] = now
+            self.lastEnterWasFalse[key] = false
             self.bumpMetric(detector, enters: 1)
         } else if event == "EXIT" {
             self.lastExitAt[key] = now
@@ -694,6 +708,7 @@ final class ShadowPresenceLab: ObservableObject {
             if let effective = self.effectiveTruth(venue: venue, at: now),
                effective.kind == .outsideNearby || effective.kind == .left {
                 message += " FALSE ENTER"
+                self.lastEnterWasFalse[key] = true
                 self.bumpMetric(detector, falseEnter: 1)
             }
         }
@@ -772,30 +787,35 @@ final class ShadowPresenceLab: ObservableObject {
         let label: String
         switch marker.kind {
         case .inside:
-            if let enter = self.lastEnterAt[self.eventKey(detector: detector, venue: venue)],
+            let enterKey = self.eventKey(detector: detector, venue: venue)
+            if let enter = self.lastEnterAt[enterKey],
                at.timeIntervalSince(enter) <= self.truthWindow,
                enter <= at {
-                let afterBoundary: Bool = {
-                    if let boundary = self.mostRecentTruth(
-                        kinds: [.outsideNearby, .left],
-                        venue: venue,
-                        before: at
-                    ) {
-                        return enter > boundary.at
-                    }
-                    return true
-                }()
                 let delay = enter.timeIntervalSince(at) // negative when detector was earlier
                 let delta = Int(delay)
-                if afterBoundary, currentlyInside {
-                    if recordDelays {
-                        self.bumpMetric(detector, enterDelay: delay)
-                    }
-                    label = "entered \(delta)s"
-                } else if !currentlyInside {
+                if self.lastEnterWasFalse[enterKey] == true {
                     label = "not yet (false enter \(delta)s)"
                 } else {
-                    label = "not yet"
+                    let afterBoundary: Bool = {
+                        if let boundary = self.mostRecentTruth(
+                            kinds: [.outsideNearby, .left],
+                            venue: venue,
+                            before: at
+                        ) {
+                            return enter > boundary.at
+                        }
+                        return true
+                    }()
+                    if afterBoundary, currentlyInside {
+                        if recordDelays {
+                            self.bumpMetric(detector, enterDelay: delay)
+                        }
+                        label = "entered \(delta)s"
+                    } else if !currentlyInside {
+                        label = "not yet (false enter \(delta)s)"
+                    } else {
+                        label = "not yet"
+                    }
                 }
             } else {
                 label = "not yet"

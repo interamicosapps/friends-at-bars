@@ -24,6 +24,8 @@ enum AppConfig {
     static let venueRadiusMeters: Double = 100
     /// Larger OS geofence / approach radius — wakes the app before the footprint.
     static let venueApproachRadiusMeters: Double = 400
+    /// Background continuous GPS: pause when nearest venue center is beyond this (Always mode).
+    static let continuousGpsRadiusMeters: Double = 200
     /// Outside this distance from footprint edge, sticky exit countdown starts.
     /// (Presence itself is polygon containment; buffer is for sticky / wait prompt.)
     static let venueExitRadiusMeters: Double = 15
