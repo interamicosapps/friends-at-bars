@@ -26,6 +26,8 @@ struct BarFestApp: App {
 private struct AppRootView: View {
     @EnvironmentObject private var appModel: AppModel
     @State private var showSplash = true
+    @State private var stopCountingPromptVenue: String?
+    @State private var stopCountingPromptResolved = false
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
@@ -44,9 +46,45 @@ private struct AppRootView: View {
         .animation(.easeOut(duration: 0.15), value: showSplash)
         .onAppear {
             VenueLiveLocationEngine.shared.setAppIsActive(scenePhase == .active)
+            if scenePhase == .active {
+                presentStopCountingPromptIfNeeded()
+            }
         }
         .onChange(of: scenePhase) { _, phase in
             VenueLiveLocationEngine.shared.setAppIsActive(phase == .active)
+            if phase == .active {
+                presentStopCountingPromptIfNeeded()
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .barFestStopCountingPending)) { _ in
+            presentStopCountingPromptIfNeeded()
+        }
+        .alert(
+            stopCountingPromptVenue.map { "Stop counting you at \($0)?" } ?? "Stop counting?",
+            isPresented: Binding(
+                get: { stopCountingPromptVenue != nil },
+                set: { presenting in
+                    if !presenting {
+                        stopCountingPromptVenue = nil
+                        stopCountingPromptResolved = false
+                    }
+                }
+            )
+        ) {
+            Button("Keep counting", role: .cancel) {
+                stopCountingPromptResolved = true
+                VenueLiveLocationEngine.shared.resolveStopCountingPrompt(stopCounting: false)
+                stopCountingPromptVenue = nil
+            }
+            Button("Stop counting me here") {
+                stopCountingPromptResolved = true
+                VenueLiveLocationEngine.shared.resolveStopCountingPrompt(stopCounting: true)
+                stopCountingPromptVenue = nil
+            }
+        } message: {
+            Text(
+                "You've been here overnight. Want Bar Fest to stop counting you here? This setting stays on your phone."
+            )
         }
         .task {
             DiagnosticLog.shared.append(
@@ -59,6 +97,12 @@ private struct AppRootView: View {
                 message: "AppRoot bootstrap task returned initialBootstrapFinished=\(appModel.initialBootstrapFinished)"
             )
         }
+    }
+
+    private func presentStopCountingPromptIfNeeded() {
+        guard stopCountingPromptVenue == nil else { return }
+        stopCountingPromptResolved = false
+        stopCountingPromptVenue = VenueLiveLocationEngine.shared.peekPendingStopCountingVenue()
     }
 }
 

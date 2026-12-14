@@ -29,7 +29,18 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
         static let skipSupabase = "barfest_native_skipSupabase"
         static let trackingEnabled = "barfest_native_trackingEnabled"
         static let stickyVenue = "barfest_native_stickyVenue"
+        static let stickySinceAt = "barfest_native_stickySinceAt"
         static let pendingWrites = "barfest_native_pendingWrites"
+        /// [venue: suppressedAt] for visit "No" — device only.
+        static let suppressedVenues = "barfest_native_suppressedVenues"
+        /// Permanent don't-count list — device only.
+        static let neverCountVenues = "barfest_native_neverCountVenues"
+        static let askedStopCountingVenues = "barfest_native_askedStopCountingVenues"
+        static let lastStopCountingAskAt = "barfest_native_lastStopCountingAskAt"
+        static let pendingStopCountingVenue = "barfest_native_pendingStopCountingVenue"
+        static let overnightAutoRemoveDay = "barfest_native_overnightAutoRemoveDay"
+        static let insideVenueName = "barfest_native_insideVenueName"
+        static let insideVenueSinceAt = "barfest_native_insideVenueSinceAt"
     }
 
     weak var eventDelegate: VenueLiveLocationEngineDelegate? {
@@ -80,12 +91,18 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
     /// Movement anchor for stationary pause (reset when the user moves > 30 m).
     private var movementAnchor: CLLocation?
     private var movementAnchorAt: Date?
+    /// After resume, far-pause only from fixes newer than this (blocks stale reprocess).
+    private var continuousResumedAt: Date?
     /// Near a venue edge without sticky: tighter 3 m filter for doorstep dwell.
     private var doorstepModeOn = false
     private var doorstepVenue: String?
     /// When the current doorstep approach started for a venue (reset when edge > 40 m).
     private var doorstepApproachStartedAt: [String: Date] = [:]
     private var lastStaleFixLogAt: Date = .distantPast
+    /// Last successful live-location upsert time per venue (heartbeat dedupe).
+    private var lastSuccessfulUpsertAtByVenue: [String: Date] = [:]
+    /// Last heartbeat attempt time per venue (catches in-flight duplicate starts).
+    private var lastHeartbeatAttemptAtByVenue: [String: Date] = [:]
     private var watchdogTimer: DispatchSourceTimer?
     private var stickyHeartbeatTimer: DispatchSourceTimer?
     private var monitoredVenueNames: Set<String> = []
@@ -103,8 +120,10 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
     /// Foreground: hold the dwell write until the user answers or leaves the app.
     private var appIsActive = false
     private var presencePromptsEnabled = true
-    /// No for this visit. Blocks live and recent writes until exit.
-    private var suppressedVenues: Set<String> = []
+    /// No for this visit. Blocks live and recent writes until exit. [venue: suppressedAt]
+    private var suppressedVenues: [String: Date] = [:]
+    /// Permanent device-only don't-count list.
+    private var neverCountVenues: Set<String> = []
     /// Yes for this visit.
     private var acceptedVenues: Set<String> = []
     /// Question dismissed; dwell write is allowed and the question stays down.
@@ -112,6 +131,17 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
     private var waitPromptEligible = false
     /// True after we have deactivated because the user left the polygon but is still in the buffer.
     private var leftPolygonPendingExit = false
+    /// When the current sticky venue was first set (overnight check).
+    private var stickySinceAt: Date?
+    /// Physical inside footprint (even if not counted) for overnight check.
+    private var insideVenueName: String?
+    private var insideVenueSinceAt: Date?
+    /// Venues already shown the overnight stop-counting question.
+    private var askedStopCountingVenues: Set<String> = []
+    private var lastStopCountingAskAt: Date?
+    private var pendingStopCountingVenue: String?
+    /// venue → yyyy-MM-dd (America/New_York) of last overnight auto-remove.
+    private var overnightAutoRemoveDayByVenue: [String: String] = [:]
 
     private override init() {
         super.init()
@@ -122,12 +152,18 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
         manager.pausesLocationUpdatesAutomatically = false
         manager.activityType = .other
         if #available(iOS 11.0, *) {
-            manager.showsBackgroundLocationIndicator = true
+            manager.showsBackgroundLocationIndicator = false
         }
         stickyVenue = UserDefaults.standard.string(forKey: Keys.stickyVenue)
         if let stickyVenue {
             lastWrittenVenue = stickyVenue
         }
+        if let since = UserDefaults.standard.object(forKey: Keys.stickySinceAt) as? Date {
+            stickySinceAt = since
+        } else if stickyVenue != nil {
+            stickySinceAt = Date()
+        }
+        loadDeviceOnlyPresencePrefs()
     }
 
     /// Runs `work` on the engine queue without deadlocking when already on that queue.
@@ -358,6 +394,7 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
             dismissedVenues.removeAll()
             doorstepApproachStartedAt.removeAll()
         }
+        persistSuppressedVenues()
         publishConfirmedInside([])
 
         if deactivate, stickyVenue != nil || lastWrittenVenue != nil {
@@ -671,6 +708,7 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
         let offVenue = venue ?? previousVenue ?? "?"
         doorstepModeOn = false
         doorstepVenue = nil
+        resetMovementAnchorToNow()
         let reasonText: String
         if reason == "cap" {
             logPresence("doorstep cap reached \(offVenue)")
@@ -737,11 +775,17 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
         }
 
         let continuousRadius = AppConfig.continuousGpsRadiusMeters
+        let fixAfterResume: Bool = {
+            guard let resumed = continuousResumedAt else { return true }
+            guard let location else { return false }
+            return location.timestamp > resumed
+        }()
         let farShouldPause =
             !appIsActive
             && stickyVenue == nil
             && !doorstepModeOn
             && nearestCenterDistance > continuousRadius
+            && fixAfterResume
 
         if farShouldPause {
             pauseContinuousUpdates(reason: .far, nearestCenterDistance: nearestCenterDistance, source: source)
@@ -804,6 +848,7 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
         guard continuousUpdatesPaused else { return }
         continuousUpdatesPaused = false
         continuousPauseReason = nil
+        continuousResumedAt = Date()
         stopStationaryRegionMonitoring()
         resetMovementAnchorToNow()
         DispatchQueue.main.async { [weak self] in
@@ -876,6 +921,7 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
                 )
             }
             self.evaluateStickyTimers(source: "watchdog")
+            self.evaluateOvernightStopCounting()
         }
         timer.resume()
         watchdogTimer = timer
@@ -965,6 +1011,17 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
                 }
                 return
             }
+            let recentSuccess = lastSuccessfulUpsertAtByVenue[venue]
+            let recentAttempt = lastHeartbeatAttemptAtByVenue[venue]
+            let recent = [recentSuccess, recentAttempt].compactMap { $0 }.max()
+            if let recent {
+                let ago = Int(Date().timeIntervalSince(recent))
+                if ago < 60 {
+                    logPresence("heartbeat skipped (recent write \(ago)s ago)")
+                    return
+                }
+            }
+            lastHeartbeatAttemptAtByVenue[venue] = Date()
             performUpsert(
                 venueName: venue,
                 latitude: lat,
@@ -1127,6 +1184,9 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
             logPresence("scan[\(source)] no coords on venues", level: "warn")
             return
         }
+
+        defer { evaluateOvernightStopCounting() }
+        updateInsideVenueTracking(location: location, scored: scored)
 
         updateAccuracyForDistance(nearest.centerDistance)
         evaluateContinuousUpdates(
@@ -1482,6 +1542,7 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
             acceptedVenues.removeAll()
             dismissedVenues.removeAll()
         }
+        persistSuppressedVenues()
         publishConfirmedInside([])
         clearSticky(reason: source)
         resetDwell()
@@ -1530,6 +1591,27 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
         }
     }
 
+    /// Venue waiting for the overnight stop-counting alert, if any.
+    func peekPendingStopCountingVenue() -> String? {
+        onEngineQueue { pendingStopCountingVenue }
+    }
+
+    /// Resolve the overnight alert. `stopCounting` true → neverCount; either way marks asked.
+    func resolveStopCountingPrompt(stopCounting: Bool) {
+        let venue: String? = onEngineQueue { pendingStopCountingVenue }
+        guard let venue else { return }
+        if stopCounting {
+            neverCount(venue: venue)
+        }
+        onEngineQueue {
+            askedStopCountingVenues.insert(venue)
+            lastStopCountingAskAt = Date()
+            pendingStopCountingVenue = nil
+        }
+        persistAskedStopCounting()
+        persistPendingStopCountingVenue()
+    }
+
     /// Mock check-ins skip the question and keep the normal dwell write.
     func setPresencePromptsEnabled(_ enabled: Bool) {
         let turnedOff = presencePromptsEnabled && !enabled
@@ -1542,10 +1624,11 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
     /// Yes: count this bar now. Other bars in the question are not counted.
     func acceptPresence(venue: String) {
         onEngineQueue {
-            suppressedVenues.remove(venue)
+            suppressedVenues.removeValue(forKey: venue)
             dismissedVenues.remove(venue)
             acceptedVenues.insert(venue)
         }
+        persistSuppressedVenues()
         ShadowPresenceLab.shared.markTruth(.inside, venue: venue, source: "prompt-yes")
         logPresence("presence accepted \(venue)")
         writeVenueNow(venue, source: "confirm-yes", force: true)
@@ -1554,13 +1637,15 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
     /// No: do not count these bars until this visit ends.
     func declinePresence(venues: [String]) {
         guard !venues.isEmpty else { return }
+        let now = Date()
         onEngineQueue {
             for venue in venues {
-                suppressedVenues.insert(venue)
+                suppressedVenues[venue] = now
                 acceptedVenues.remove(venue)
                 dismissedVenues.remove(venue)
             }
         }
+        persistSuppressedVenues()
         logPresence("presence declined \(venues.joined(separator: ", "))")
         let written = onEngineQueue { lastWrittenVenue }
         if let written, venues.contains(written) {
@@ -1571,13 +1656,42 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
     /// Tap away: dwell write proceeds, and the question stays down for this visit.
     func dismissPresenceQuestion(venues: [String]) {
         onEngineQueue {
-            for venue in venues where !suppressedVenues.contains(venue) {
+            for venue in venues where suppressedVenues[venue] == nil {
                 dismissedVenues.insert(venue)
                 acceptedVenues.remove(venue)
             }
         }
         logPresence("presence question dismissed \(venues.joined(separator: ", "))")
         releaseHeldWrite(source: "dismiss")
+    }
+
+    /// Permanent device-only: never count or ask about this venue.
+    func neverCount(venue: String) {
+        onEngineQueue { neverCountVenues.insert(venue) }
+        persistNeverCountVenues()
+        logPresence("never-count on \(venue)")
+        ShadowPresenceLab.shared.noteFeed("never-count on \(venue)")
+        let written = onEngineQueue { lastWrittenVenue }
+        if written == venue {
+            removeCountedPresence(venue: venue, source: "never-count")
+        }
+        let inside = onEngineQueue { confirmedInsideNames }
+        if inside.contains(venue) {
+            publishConfirmedInside(inside.filter { $0 != venue })
+        }
+    }
+
+    /// Undo a permanent don't-count.
+    func allowCounting(venue: String) {
+        onEngineQueue { neverCountVenues.remove(venue) }
+        persistNeverCountVenues()
+        logPresence("never-count off \(venue)")
+        ShadowPresenceLab.shared.noteFeed("never-count off \(venue)")
+    }
+
+    /// Sorted list of permanent don't-count venues (device only).
+    func neverCountList() -> [String] {
+        onEngineQueue { neverCountVenues.sorted() }
     }
 
     private enum PresenceWriteGate {
@@ -1588,10 +1702,19 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
 
     private func presenceWriteGate(for venue: String) -> PresenceWriteGate {
         onEngineQueue {
-            if suppressedVenues.contains(venue) { return .suppressed }
+            pruneSuppressedVenuesLocked()
+            if neverCountVenues.contains(venue) { return .suppressed }
+            if suppressedVenues[venue] != nil { return .suppressed }
             let answered = acceptedVenues.contains(venue) || dismissedVenues.contains(venue)
             if appIsActive, presencePromptsEnabled, !answered { return .hold }
             return .dwell
+        }
+    }
+
+    private func isWriteBlocked(_ venue: String) -> Bool {
+        onEngineQueue {
+            pruneSuppressedVenuesLocked()
+            return neverCountVenues.contains(venue) || suppressedVenues[venue] != nil
         }
     }
 
@@ -1675,14 +1798,17 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
     }
 
     private func publishConfirmedInside(_ names: [String]) {
-        guard names != confirmedInsideNames else { return }
-        confirmedInsideNames = names
+        let filtered = onEngineQueue {
+            names.filter { !neverCountVenues.contains($0) }
+        }
+        guard filtered != confirmedInsideNames else { return }
+        confirmedInsideNames = filtered
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             if let delegate = self.eventDelegate {
-                delegate.engine(self, didConfirmInside: names)
+                delegate.engine(self, didConfirmInside: filtered)
             } else {
-                self.pendingInsideNames = names
+                self.pendingInsideNames = filtered
             }
         }
     }
@@ -1711,8 +1837,16 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
     }
 
     private func setSticky(_ venue: String) {
+        if stickyVenue != venue {
+            stickySinceAt = Date()
+            UserDefaults.standard.set(stickySinceAt, forKey: Keys.stickySinceAt)
+        } else if stickySinceAt == nil {
+            stickySinceAt = Date()
+            UserDefaults.standard.set(stickySinceAt, forKey: Keys.stickySinceAt)
+        }
         stickyVenue = venue
         UserDefaults.standard.set(venue, forKey: Keys.stickyVenue)
+        resetMovementAnchorToNow()
         setDoorstepMode(on: false, venue: venue, reason: "sticky", edgeMeters: nil)
         applyAccuracyMode(high: true)
     }
@@ -1722,11 +1856,241 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
             logPresence("sticky cleared (\(reason)) was=\(stickyVenue ?? "nil")")
         }
         stickyVenue = nil
+        stickySinceAt = nil
         UserDefaults.standard.removeObject(forKey: Keys.stickyVenue)
+        UserDefaults.standard.removeObject(forKey: Keys.stickySinceAt)
+        resetMovementAnchorToNow()
         onEngineQueue {
             lastWrittenVenue = nil
             lastWriteAtMs = 0
         }
+    }
+
+    // MARK: - Device-only prefs (never sent to Supabase)
+
+    private func loadDeviceOnlyPresencePrefs() {
+        let defaults = UserDefaults.standard
+        if let raw = defaults.dictionary(forKey: Keys.suppressedVenues) as? [String: Double] {
+            suppressedVenues = raw.mapValues { Date(timeIntervalSince1970: $0) }
+        }
+        pruneSuppressedVenuesLocked()
+        if let list = defaults.array(forKey: Keys.neverCountVenues) as? [String] {
+            neverCountVenues = Set(list)
+        }
+        if let asked = defaults.array(forKey: Keys.askedStopCountingVenues) as? [String] {
+            askedStopCountingVenues = Set(asked)
+        }
+        lastStopCountingAskAt = defaults.object(forKey: Keys.lastStopCountingAskAt) as? Date
+        pendingStopCountingVenue = defaults.string(forKey: Keys.pendingStopCountingVenue)
+        if let days = defaults.dictionary(forKey: Keys.overnightAutoRemoveDay) as? [String: String] {
+            overnightAutoRemoveDayByVenue = days
+        }
+        insideVenueName = defaults.string(forKey: Keys.insideVenueName)
+        insideVenueSinceAt = defaults.object(forKey: Keys.insideVenueSinceAt) as? Date
+        if insideVenueName == nil {
+            insideVenueSinceAt = nil
+        } else if insideVenueSinceAt == nil {
+            insideVenueSinceAt = Date()
+        }
+    }
+
+    private func pruneSuppressedVenuesLocked() {
+        let cutoff = Date().addingTimeInterval(-12 * 3600)
+        let before = suppressedVenues.count
+        suppressedVenues = suppressedVenues.filter { $0.value >= cutoff }
+        if suppressedVenues.count != before {
+            persistSuppressedVenues()
+        }
+    }
+
+    private func persistSuppressedVenues() {
+        let snapshot: [String: Double] = onEngineQueue {
+            pruneSuppressedVenuesLocked()
+            return suppressedVenues.mapValues { $0.timeIntervalSince1970 }
+        }
+        UserDefaults.standard.set(snapshot, forKey: Keys.suppressedVenues)
+    }
+
+    private func persistNeverCountVenues() {
+        let list = onEngineQueue { Array(neverCountVenues).sorted() }
+        UserDefaults.standard.set(list, forKey: Keys.neverCountVenues)
+    }
+
+    private func persistAskedStopCounting() {
+        let snapshot: (asked: [String], lastAsk: Date?) = onEngineQueue {
+            (Array(askedStopCountingVenues).sorted(), lastStopCountingAskAt)
+        }
+        UserDefaults.standard.set(snapshot.asked, forKey: Keys.askedStopCountingVenues)
+        if let lastAsk = snapshot.lastAsk {
+            UserDefaults.standard.set(lastAsk, forKey: Keys.lastStopCountingAskAt)
+        } else {
+            UserDefaults.standard.removeObject(forKey: Keys.lastStopCountingAskAt)
+        }
+    }
+
+    private func persistPendingStopCountingVenue() {
+        let pending = onEngineQueue { pendingStopCountingVenue }
+        if let pending {
+            UserDefaults.standard.set(pending, forKey: Keys.pendingStopCountingVenue)
+        } else {
+            UserDefaults.standard.removeObject(forKey: Keys.pendingStopCountingVenue)
+        }
+    }
+
+    private func persistOvernightAutoRemoveDay() {
+        let snapshot = onEngineQueue { overnightAutoRemoveDayByVenue }
+        UserDefaults.standard.set(snapshot, forKey: Keys.overnightAutoRemoveDay)
+    }
+
+    private func newYorkCalendar() -> Calendar {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(identifier: "America/New_York") ?? .current
+        return cal
+    }
+
+    private func newYorkDayString(_ date: Date = Date()) -> String {
+        let cal = newYorkCalendar()
+        let parts = cal.dateComponents([.year, .month, .day], from: date)
+        return String(
+            format: "%04d-%02d-%02d",
+            parts.year ?? 0,
+            parts.month ?? 0,
+            parts.day ?? 0
+        )
+    }
+
+    private func isNewYorkMorningHours(_ date: Date = Date()) -> Bool {
+        let hour = newYorkCalendar().component(.hour, from: date)
+        return hour >= 5 && hour < 11
+    }
+
+    private func updateInsideVenueTracking(location: CLLocation, scored: [VenueScore]) {
+        let accuracy = location.horizontalAccuracy
+        guard accuracy > 0, accuracy <= 50 else { return }
+
+        if let present = scored.first(where: \.inside) {
+            if insideVenueName != present.name {
+                insideVenueName = present.name
+                insideVenueSinceAt = Date()
+                persistInsideVenueTracking()
+            } else if insideVenueSinceAt == nil {
+                insideVenueSinceAt = Date()
+                persistInsideVenueTracking()
+            }
+            return
+        }
+
+        guard let tracked = insideVenueName else { return }
+        let edge: Double
+        if let score = scored.first(where: { $0.name == tracked }) {
+            edge = score.edgeDistance
+        } else if let measured = distanceToFootprintEdge(
+            named: tracked,
+            latitude: location.coordinate.latitude,
+            longitude: location.coordinate.longitude
+        ) {
+            edge = measured
+        } else {
+            clearInsideVenueTracking()
+            return
+        }
+        if edge > 15 {
+            clearInsideVenueTracking()
+        }
+    }
+
+    private func clearInsideVenueTracking() {
+        insideVenueName = nil
+        insideVenueSinceAt = nil
+        persistInsideVenueTracking()
+    }
+
+    private func persistInsideVenueTracking() {
+        let snapshot = onEngineQueue { (insideVenueName, insideVenueSinceAt) }
+        if let name = snapshot.0 {
+            UserDefaults.standard.set(name, forKey: Keys.insideVenueName)
+        } else {
+            UserDefaults.standard.removeObject(forKey: Keys.insideVenueName)
+        }
+        if let since = snapshot.1 {
+            UserDefaults.standard.set(since, forKey: Keys.insideVenueSinceAt)
+        } else {
+            UserDefaults.standard.removeObject(forKey: Keys.insideVenueSinceAt)
+        }
+    }
+
+    private func notifyStopCountingPending() {
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(name: .barFestStopCountingPending, object: nil)
+        }
+    }
+
+    /// Overnight stay → drop count, suppress visit, queue stop-counting alert.
+    private func evaluateOvernightStopCounting() {
+        pruneSuppressedVenuesLocked()
+
+        let stickyCandidate: (venue: String, since: Date)? = {
+            guard let venue = stickyVenue, let since = stickySinceAt else { return nil }
+            return (venue, since)
+        }()
+        let insideCandidate: (venue: String, since: Date)? = {
+            guard stickyCandidate == nil else { return nil }
+            guard let venue = insideVenueName, let since = insideVenueSinceAt else { return nil }
+            return (venue, since)
+        }()
+        guard let candidate = stickyCandidate ?? insideCandidate else { return }
+        let venue = candidate.venue
+        let since = candidate.since
+        let usingInsideOnly = stickyCandidate == nil
+
+        guard Date().timeIntervalSince(since) >= 2 * 3600 else { return }
+        guard isNewYorkMorningHours() else { return }
+        guard !neverCountVenues.contains(venue) else { return }
+        guard !askedStopCountingVenues.contains(venue) else { return }
+        if let lastAsk = lastStopCountingAskAt,
+           Date().timeIntervalSince(lastAsk) < 7 * 24 * 3600 {
+            return
+        }
+        let today = newYorkDayString()
+        if overnightAutoRemoveDayByVenue[venue] == today { return }
+        if pendingStopCountingVenue == venue { return }
+
+        if usingInsideOnly {
+            guard let loc = lastKnownLocation,
+                  Date().timeIntervalSince(loc.timestamp) <= 120,
+                  isInsideFootprint(
+                      named: venue,
+                      latitude: loc.coordinate.latitude,
+                      longitude: loc.coordinate.longitude
+                  )
+            else { return }
+        } else {
+            let loc = lastKnownLocation
+            let inside: Bool = {
+                guard let loc else { return false }
+                return isInsideFootprint(
+                    named: venue,
+                    latitude: loc.coordinate.latitude,
+                    longitude: loc.coordinate.longitude
+                )
+            }()
+            let stillThere = stickyVenue == venue || inside || suppressedVenues[venue] != nil
+            guard stillThere else { return }
+        }
+
+        let written = lastWrittenVenue
+        if written == venue {
+            removeCountedPresence(venue: venue, source: "overnight")
+        }
+        suppressedVenues[venue] = Date()
+        persistSuppressedVenues()
+        pendingStopCountingVenue = venue
+        persistPendingStopCountingVenue()
+        overnightAutoRemoveDayByVenue[venue] = today
+        persistOvernightAutoRemoveDay()
+        logPresence("overnight auto-remove \(venue)")
+        ShadowPresenceLab.shared.noteFeed("overnight auto-remove \(venue)")
+        notifyStopCountingPending()
     }
 
     // MARK: - Writes + offline queue
@@ -1843,7 +2207,7 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
         source: String,
         venueChanged: Bool
     ) {
-        if onEngineQueue({ suppressedVenues.contains(venueName) }) {
+        if isWriteBlocked(venueName) {
             logPresence("write skipped suppressed \(venueName) [\(source)]")
             return
         }
@@ -1910,7 +2274,7 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
             guard let self else { return }
             switch result {
             case .success:
-                if self.onEngineQueue({ self.suppressedVenues.contains(venueName) }) {
+                if self.isWriteBlocked(venueName) {
                     self.expirePresenceVisit(venueName: venueName, source: "declined-after-write")
                     return
                 }
@@ -1970,13 +2334,14 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
             guard let self else { return }
             switch result {
             case .success:
-                if self.onEngineQueue({ self.suppressedVenues.contains(venueName) }) {
+                if self.isWriteBlocked(venueName) {
                     self.enqueueOrSendDeactivate(source: "declined-after-write")
                     return
                 }
                 self.onEngineQueue {
                     self.lastWrittenVenue = venueName
                     self.lastWriteAtMs = Date().timeIntervalSince1970 * 1000
+                    self.lastSuccessfulUpsertAtByVenue[venueName] = Date()
                 }
                 self.setSticky(venueName)
                 var line = "upsert ok[\(source)] \(venueName) sticky=ON"
@@ -2093,4 +2458,9 @@ protocol VenueLiveLocationEngineDelegate: AnyObject {
         primary: String?,
         waitPromptEligible: Bool
     )
+}
+
+extension Notification.Name {
+    /// Posted on the main queue when overnight auto-remove sets `pendingStopCountingVenue`.
+    static let barFestStopCountingPending = Notification.Name("barFestStopCountingPending")
 }

@@ -55,6 +55,8 @@ private struct VenueBarPage: View {
 
     @EnvironmentObject private var appModel: AppModel
     @State private var index = 0
+    @State private var showNeverCountConfirm = false
+    @State private var isNeverCounted = false
     private let rotateSeconds: TimeInterval = 4
 
     private var current: CatalogListing? {
@@ -139,11 +141,44 @@ private struct VenueBarPage: View {
                 }
                 .buttonStyle(.plain)
             }
+
+            Button {
+                if isNeverCounted {
+                    VenueLiveLocationEngine.shared.allowCounting(venue: venue.name)
+                    isNeverCounted = false
+                } else {
+                    showNeverCountConfirm = true
+                }
+            } label: {
+                Text(isNeverCounted ? "Count me here again" : "Don't count me here")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 6)
+            }
+            .buttonStyle(.plain)
         }
         .padding()
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .onAppear { index = 0 }
+        .onAppear {
+            index = 0
+            isNeverCounted = VenueLiveLocationEngine.shared.neverCountList().contains(venue.name)
+        }
         .onChange(of: listings.map(\.id)) { _, _ in index = 0 }
+        .alert(
+            "Don't count me here?",
+            isPresented: $showNeverCountConfirm
+        ) {
+            Button("Cancel", role: .cancel) {}
+            Button("Don't count me here", role: .destructive) {
+                VenueLiveLocationEngine.shared.neverCount(venue: venue.name)
+                isNeverCounted = true
+            }
+        } message: {
+            Text(
+                "Bar Fest won't count you at \(venue.name) or ask you about it. This setting stays on your phone, and you can undo it anytime."
+            )
+        }
     }
 
     private func dealCard(_ item: CatalogListing) -> some View {

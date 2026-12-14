@@ -20,6 +20,7 @@ struct ActivitiesView: View {
     @State private var allowCheckInOverlay = false
     @State private var checkInRevealTask: Task<Void, Never>?
     @State private var feedbackContext: CatalogFeedbackContext?
+    @State private var showNotCountedPlaces = false
 
     private var searchQuery: String {
         venueSearch.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -264,6 +265,17 @@ struct ActivitiesView: View {
                     }
 
                     if showBarAttendance {
+                        Button {
+                            showNotCountedPlaces = true
+                        } label: {
+                            Text("Places you're not counted")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .frame(maxWidth: .infinity)
+                        .padding(.top, 8)
+
                         LegalLinks()
                             .frame(maxWidth: .infinity)
                             .padding(.top, 12)
@@ -273,7 +285,10 @@ struct ActivitiesView: View {
             }
             .scrollDismissesKeyboard(.interactively)
             .background(Color.black.ignoresSafeArea())
-            .toolbar(.hidden, for: .navigationBar)
+            .toolbar(showNotCountedPlaces ? .visible : .hidden, for: .navigationBar)
+            .navigationDestination(isPresented: $showNotCountedPlaces) {
+                NotCountedPlacesView()
+            }
             .refreshable { await reload(fromPullToRefresh: true) }
 
                 if waitPopupIsPresented {
