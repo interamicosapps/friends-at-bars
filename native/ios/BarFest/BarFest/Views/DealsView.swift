@@ -247,6 +247,15 @@ struct DealsView: View {
                     .font(.body.weight(.semibold))
                     .foregroundStyle(.white)
                 Spacer(minLength: 8)
+                if item.priority > 0 {
+                    Text(DealPlacement.featuredLabel)
+                        .font(.caption2.weight(.bold))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Self.dealGold.opacity(0.22))
+                        .foregroundStyle(Self.dealGold)
+                        .clipShape(Capsule())
+                }
                 if !item.area.isEmpty {
                     Text(item.area)
                         .font(.caption2)

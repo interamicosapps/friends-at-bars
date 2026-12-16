@@ -1,226 +1,252 @@
+import CoreLocation
 import SwiftUI
+import UIKit
 
-/// Priority deals carousel (web Activities `BarDealsCarousel` parity) — dark theme.
-/// Shows a "Hot Deals" placeholder for a short beat, then crossfades into the cycling deals.
-struct PriorityDealsCarousel: View {
+/// Tonight carousel on Activity: paged deals with a peek of the next card.
+struct TonightDealsCarousel: View {
     let items: [CatalogListing]
-    @State private var index = 0
+    let venueCounts: [String: Int]
+    let displayLocation: CLLocation?
+    let venuesByName: [String: CatalogVenue]
+    let areaAccents: [String: Color]
+    let areaTitle: String?
+    @State private var scrolledID: UUID?
     @State private var detailItem: CatalogListing?
-    @State private var cycleToken = UUID()
-    @State private var showPlaceholder = true
-    private let rotateSeconds: TimeInterval = 3
-    private let placeholderSeconds: TimeInterval = 1.6
 
-    private static let fullDayNames = [
-        "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday",
-    ]
+    static let gold = Color(red: 0.95, green: 0.72, blue: 0.28)
+    static let cardStroke = Color(red: 1.0, green: 0.78, blue: 0.35).opacity(0.55)
 
-    private static let gold = Color(red: 0.95, green: 0.72, blue: 0.28)
-    private static let cardStroke = Color(red: 1.0, green: 0.78, blue: 0.35).opacity(0.55)
-
-    private var cardBackground: some View {
-        RoundedRectangle(cornerRadius: 14, style: .continuous)
-            .fill(
-                LinearGradient(
-                    colors: [
-                        Color(red: 0.58, green: 0.40, blue: 0.14),
-                        Color(red: 0.42, green: 0.28, blue: 0.12),
-                        Color(red: 0.30, green: 0.20, blue: 0.10),
-                    ],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                )
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(Self.cardStroke, lineWidth: 1)
-            )
-            .shadow(color: Self.gold.opacity(0.14), radius: 10, y: 2)
+    private var currentIndex: Int {
+        guard let scrolledID, let idx = items.firstIndex(where: { $0.id == scrolledID }) else {
+            return 0
+        }
+        return idx
     }
 
     var body: some View {
-        ZStack {
-            if showPlaceholder {
-                hotDealsPlaceholder
-                    .transition(.opacity)
-            } else if !items.isEmpty {
-                carouselBody
-                    .transition(.opacity)
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text(areaTitle.map { "Tonight in \($0)" } ?? "Tonight")
+                    .font(.caption.weight(.semibold))
+                    .tracking(0.6)
+                    .foregroundStyle(.white.opacity(0.7))
+                Spacer(minLength: 8)
+                Text("\(currentIndex + 1) / \(items.count)")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.white.opacity(0.45))
+            }
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(spacing: 10) {
+                    ForEach(items) { item in
+                        TonightDealCard(
+                            item: item,
+                            liveCount: venueCounts[item.venue_name] ?? 0,
+                            distanceText: distanceText(for: item),
+                            areaAccent: areaAccents[item.area] ?? CampusArea.matching(areaRaw: item.area)?.accentColor ?? .blue
+                        )
+                        .containerRelativeFrame(.horizontal) { length, _ in
+                            length * 0.85
+                        }
+                        .id(item.id)
+                        .onTapGesture { self.detailItem = item }
+                    }
+                }
+                .scrollTargetLayout()
+            }
+            .scrollTargetBehavior(.viewAligned)
+            .scrollPosition(id: $scrolledID)
+            .onChange(of: scrolledID) { old, new in
+                guard old != nil, new != nil, old != new else { return }
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
             }
         }
-        .frame(
-            maxWidth: .infinity,
-            minHeight: (showPlaceholder || !items.isEmpty) ? 118 : 0,
-            alignment: .top
-        )
-        .animation(.easeInOut(duration: 0.45), value: showPlaceholder)
-        .animation(.easeInOut(duration: 0.45), value: items.isEmpty)
+        .animation(.easeInOut(duration: 0.28), value: items.map(\.id))
+        .onAppear {
+            if self.scrolledID == nil {
+                self.scrolledID = self.items.first?.id
+            }
+        }
+        .onChange(of: items.map(\.id)) { _, ids in
+            if let scrolledID = self.scrolledID, ids.contains(scrolledID) { return }
+            self.scrolledID = ids.first
+        }
         .sheet(item: $detailItem) { item in
             PriorityDealDetailSheet(item: item)
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
         }
-        .onAppear {
-            index = 0
-        }
-        .onChange(of: items.map(\.id)) { _, _ in
-            index = 0
-            cycleToken = UUID()
-        }
-        .task {
-            guard showPlaceholder else { return }
-            try? await Task.sleep(nanoseconds: UInt64(placeholderSeconds * 1_000_000_000))
-            guard !Task.isCancelled else { return }
-            withAnimation(.easeInOut(duration: 0.45)) {
-                showPlaceholder = false
-            }
-        }
     }
 
-    private var hotDealsPlaceholder: some View {
+    private func distanceText(for item: CatalogListing) -> String? {
+        guard let displayLocation, let venue = venuesByName[item.venue_name] else { return nil }
+        let meters = GeographyResolver.haversineMeters(
+            lat1: displayLocation.coordinate.latitude,
+            lon1: displayLocation.coordinate.longitude,
+            lat2: venue.latitude,
+            lon2: venue.longitude
+        )
+        return USDistanceFormat.string(meters: meters)
+    }
+}
+
+private struct TonightDealCard: View {
+    let item: CatalogListing
+    let liveCount: Int
+    let distanceText: String?
+    let areaAccent: Color
+
+    private var featured: Bool { item.priority > 0 }
+    private var titleText: String {
+        let trimmed = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? item.venue_name : trimmed
+    }
+
+    var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("BAR DEAL")
-                .font(.caption2.weight(.bold))
-                .foregroundStyle(Self.gold)
-                .tracking(0.6)
-            Text("Hot Deals")
+            if featured && liveCount > 0 {
+                HStack {
+                    Spacer(minLength: 0)
+                    featuredPill
+                }
+            }
+
+            HStack(alignment: .center, spacing: 8) {
+                Text(item.venue_name.uppercased())
+                    .font(.caption.weight(.semibold))
+                    .tracking(0.6)
+                    .foregroundStyle(.white.opacity(0.7))
+                    .lineLimit(1)
+                Spacer(minLength: 8)
+                if liveCount > 0 {
+                    livePill
+                } else if featured {
+                    featuredPill
+                }
+            }
+
+            Text(titleText)
                 .font(.title3.bold())
                 .foregroundStyle(.white)
-            Text(" ")
-                .font(.caption.weight(.medium))
-                .foregroundStyle(.white.opacity(0.7))
-                .accessibilityHidden(true)
-        }
-        .padding(14)
-        .frame(maxWidth: .infinity, minHeight: 118, alignment: .leading)
-        .background(cardBackground)
-        .accessibilityLabel("Hot Deals loading")
-    }
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
 
-    private var current: CatalogListing { items[index % items.count] }
-
-    private var carouselBody: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .top) {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(carouselLabel(for: current.type_labels))
-                        .font(.caption2.weight(.bold))
-                        .foregroundStyle(Self.gold)
-                        .tracking(0.6)
-                    HStack(spacing: 6) {
-                        ForEach(current.type_labels, id: \.self) { label in
-                            Text(label)
-                                .font(.caption2.weight(.semibold))
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 3)
-                                .background(badgeColor(for: label).opacity(0.28))
-                                .foregroundStyle(badgeColor(for: label))
-                                .clipShape(Capsule())
-                        }
-                    }
+            HStack(spacing: 6) {
+                let time = item.time_label.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !time.isEmpty || distanceText != nil {
+                    Text(bottomMeta(time: time))
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.white.opacity(0.65))
+                        .lineLimit(1)
                 }
-                Spacer(minLength: 8)
-                if items.count > 1 {
-                    HStack(spacing: 6) {
-                        ForEach(0 ..< items.count, id: \.self) { i in
-                            Circle()
-                                .fill(i == index ? Self.gold : Color.white.opacity(0.45))
-                                .frame(width: i == index ? 8 : 7, height: i == index ? 8 : 7)
-                        }
-                    }
-                    .padding(.top, 2)
+                Spacer(minLength: 4)
+                ForEach(Array(item.type_labels.prefix(2)), id: \.self) { label in
+                    Text(label)
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(badgeColor(for: label).opacity(0.28))
+                        .foregroundStyle(badgeColor(for: label))
+                        .clipShape(Capsule())
                 }
-            }
-
-            if !current.title.isEmpty {
-                Text(current.title)
-                    .font(.title3.bold())
-                    .foregroundStyle(.white)
-            }
-            Text(current.venue_name)
-                .font(current.title.isEmpty ? .title3.bold() : .subheadline.weight(.semibold))
-                .foregroundStyle(.white)
-            if let when = dayTimeLabel(current), !when.isEmpty {
-                Text(when)
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.white.opacity(0.7))
             }
         }
         .padding(14)
-        .frame(maxWidth: .infinity, minHeight: 118, alignment: .leading)
+        .frame(maxWidth: .infinity, minHeight: 130, alignment: .topLeading)
         .background(cardBackground)
+        .overlay(alignment: .leading) {
+            if !featured {
+                RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                    .fill(areaAccent)
+                    .frame(width: 3)
+                    .padding(.vertical, 10)
+                    .padding(.leading, 1)
+            }
+        }
         .contentShape(Rectangle())
-        .onTapGesture {
-            detailItem = current
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(accessibilityText)
+        .accessibilityAddTraits(.isButton)
+    }
+
+    private var featuredPill: some View {
+        Text(DealPlacement.featuredLabel)
+            .font(.caption2.weight(.bold))
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(TonightDealsCarousel.gold.opacity(0.22))
+            .foregroundStyle(TonightDealsCarousel.gold)
+            .clipShape(Capsule())
+    }
+
+    private var livePill: some View {
+        HStack(spacing: 5) {
+            Circle()
+                .fill(Color(red: 0.32, green: 0.82, blue: 0.48))
+                .frame(width: 6, height: 6)
+                .modifier(SoftPulse())
+            Text("\(liveCount) here")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.white.opacity(0.85))
         }
-        .simultaneousGesture(swipeGesture)
-        .task(id: "\(items.count)-\(cycleToken.uuidString)-\(showPlaceholder)") {
-            guard !showPlaceholder, items.count > 1 else { return }
-            while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: UInt64(rotateSeconds * 1_000_000_000))
-                guard !Task.isCancelled, !showPlaceholder, items.count > 1 else { break }
-                guard detailItem == nil else { continue }
-                withAnimation(.easeInOut(duration: 0.25)) {
-                    index = (index + 1) % items.count
-                }
-            }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3)
+        .background(Color.white.opacity(0.1))
+        .clipShape(Capsule())
+    }
+
+    @ViewBuilder
+    private var cardBackground: some View {
+        let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+        if featured {
+            shape
+                .fill(Color.white.opacity(0.07))
+                .overlay(shape.strokeBorder(TonightDealsCarousel.cardStroke, lineWidth: 1))
+                .shadow(color: TonightDealsCarousel.gold.opacity(0.18), radius: 10, y: 2)
+        } else {
+            shape
+                .fill(Color.white.opacity(0.07))
+                .overlay(shape.strokeBorder(Color.white.opacity(0.06), lineWidth: 1))
         }
     }
 
-    private var swipeGesture: some Gesture {
-        DragGesture(minimumDistance: 24)
-            .onEnded { value in
-                guard items.count > 1 else { return }
-                let dx = value.translation.width
-                let dy = value.translation.height
-                guard abs(dx) > abs(dy), abs(dx) > 40 else { return }
-                withAnimation(.easeInOut(duration: 0.25)) {
-                    if dx < 0 {
-                        index = (index + 1) % items.count
-                    } else {
-                        index = (index - 1 + items.count) % items.count
-                    }
-                }
-                cycleToken = UUID()
-            }
-    }
-
-    private func carouselLabel(for labels: [String]) -> String {
-        if labels.contains(where: { $0.localizedCaseInsensitiveContains("event") }) {
-            return "BAR EVENT"
-        }
-        return "BAR DEAL"
+    private func bottomMeta(time: String) -> String {
+        if time.isEmpty { return distanceText ?? "" }
+        if let distanceText { return "\(time) · \(distanceText)" }
+        return time
     }
 
     private func badgeColor(for label: String) -> Color {
         if label.localizedCaseInsensitiveContains("event") {
             return Color(red: 0.78, green: 0.58, blue: 0.95)
         }
-        return Self.gold
+        return TonightDealsCarousel.gold
     }
 
-    private func dayTimeLabel(_ item: CatalogListing) -> String? {
-        let days = item.days_of_week.sorted()
-        let dayPart: String
-        if days.isEmpty {
-            dayPart = ""
-        } else if days.count == 1, let d = days.first, (0 ..< Self.fullDayNames.count).contains(d) {
-            dayPart = Self.fullDayNames[d]
-        } else {
-            let short = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
-            dayPart = days.compactMap { d in
-                (0 ..< short.count).contains(d) ? short[d] : nil
-            }.joined(separator: ", ")
-        }
+    private var accessibilityText: String {
+        var parts: [String] = []
+        if featured { parts.append("\(DealPlacement.featuredLabel).") }
+        parts.append("\(titleText) at \(item.venue_name)")
         let time = item.time_label.trimmingCharacters(in: .whitespacesAndNewlines)
-        if dayPart.isEmpty && time.isEmpty { return nil }
-        if dayPart.isEmpty { return time }
-        if time.isEmpty { return dayPart }
-        return "\(dayPart)  \(time)"
+        if !time.isEmpty { parts.append(time) }
+        if liveCount > 0 { parts.append("\(liveCount) here now") }
+        if let distanceText { parts.append(distanceText) }
+        return parts.joined(separator: ", ")
     }
 }
 
-private struct PriorityDealDetailSheet: View {
+private struct SoftPulse: ViewModifier {
+    @State private var on = false
+
+    func body(content: Content) -> some View {
+        content
+            .opacity(on ? 1 : 0.45)
+            .animation(.easeInOut(duration: 1.1).repeatForever(autoreverses: true), value: on)
+            .onAppear { self.on = true }
+    }
+}
+
+struct PriorityDealDetailSheet: View {
     let item: CatalogListing
     @Environment(\.dismiss) private var dismiss
 

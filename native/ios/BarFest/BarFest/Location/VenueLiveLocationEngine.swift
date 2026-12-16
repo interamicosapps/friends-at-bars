@@ -144,6 +144,10 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
     private var overnightAutoRemoveDayByVenue: [String: String] = [:]
     private var lastOvernightCheckLogKey: String?
     private var lastOvernightCheckLogAt: Date?
+    /// Last notified saved-No set, so the card is updated only when it changes.
+    private var lastNotifiedNoVenues: Set<String>?
+    /// Logged "counted without asking" once per venue per visit.
+    private var singleCandidateCountedLogged: Set<String> = []
 
 
     private override init() {
@@ -396,8 +400,10 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
             acceptedVenues.removeAll()
             dismissedVenues.removeAll()
             doorstepApproachStartedAt.removeAll()
+            singleCandidateCountedLogged.removeAll()
         }
         persistSuppressedVenues()
+        notifyActiveNoChanged()
         publishConfirmedInside([])
 
         if deactivate, stickyVenue != nil || lastWrittenVenue != nil {
@@ -430,6 +436,16 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
                 stickyVenue ?? lastWrittenVenue,
                 Int64(lastWriteAtMs)
             )
+        }
+    }
+
+    /// Read-only last fix for Activity distances. Nil if missing, stale, or coarse.
+    func lastDisplayLocation(maxAge: TimeInterval = 600) -> CLLocation? {
+        onEngineQueue {
+            guard let loc = self.lastKnownLocation else { return nil }
+            guard Date().timeIntervalSince(loc.timestamp) <= maxAge else { return nil }
+            guard loc.horizontalAccuracy > 0, loc.horizontalAccuracy <= 100 else { return nil }
+            return loc
         }
     }
 
@@ -1190,6 +1206,7 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
 
         defer { evaluateOvernightStopCounting() }
         updateInsideVenueTracking(location: location, scored: scored)
+        clearSavedNoIfLeft40m(location: location, scored: scored)
 
         updateAccuracyForDistance(nearest.centerDistance)
         evaluateContinuousUpdates(
@@ -1545,12 +1562,14 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
             suppressedVenues.removeAll()
             acceptedVenues.removeAll()
             dismissedVenues.removeAll()
+            singleCandidateCountedLogged.removeAll()
             return names
         }
         for name in clearedNo {
             logPresence("No cleared \(name) (left)")
         }
         persistSuppressedVenues()
+        notifyActiveNoChanged()
         publishConfirmedInside([])
         clearSticky(reason: source)
         resetDwell()
@@ -1638,6 +1657,7 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
             acceptedVenues.insert(venue)
         }
         persistSuppressedVenues()
+        notifyActiveNoChanged()
         ShadowPresenceLab.shared.markTruth(.inside, venue: venue, source: "prompt-yes")
         logPresence("presence accepted \(venue)")
         writeVenueNow(venue, source: "confirm-yes", force: true)
@@ -1655,6 +1675,7 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
             }
         }
         persistSuppressedVenues()
+        notifyActiveNoChanged()
         logPresence("presence declined \(venues.joined(separator: ", "))")
         for venue in venues {
             let expires = now.addingTimeInterval(12 * 3600)
@@ -1719,7 +1740,16 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
             if neverCountVenues.contains(venue) { return .suppressed }
             if suppressedVenues[venue] != nil { return .suppressed }
             let answered = acceptedVenues.contains(venue) || dismissedVenues.contains(venue)
-            if appIsActive, presencePromptsEnabled, !answered { return .hold }
+            if appIsActive, presencePromptsEnabled, !answered {
+                let candidates = confirmedInsideNames.filter { name in
+                    !neverCountVenues.contains(name) && suppressedVenues[name] == nil
+                }
+                if candidates.count > 1 { return .hold }
+                if candidates.count == 1, !singleCandidateCountedLogged.contains(venue) {
+                    singleCandidateCountedLogged.insert(venue)
+                    logPresence("presence counted without asking \(venue) (single candidate)")
+                }
+            }
             return .dwell
         }
     }
@@ -1908,6 +1938,7 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
         if let name = insideVenueName, let since = insideVenueSinceAt {
             logPresence("inside-track restored \(name) since=\(formatET(since))")
         }
+        notifyActiveNoChanged()
     }
 
     private func pruneSuppressedVenuesLocked() {
@@ -1919,6 +1950,7 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
             logPresence("No expired \(name) (12h)")
         }
         persistSuppressedVenues()
+        notifyActiveNoChanged()
     }
 
     private func persistSuppressedVenues() {
@@ -2113,6 +2145,61 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
         }
     }
 
+    /// Saved "No" venues still in force after the 12 h prune.
+    func activeNoVenueNames() -> Set<String> {
+        onEngineQueue {
+            pruneSuppressedVenuesLocked()
+            return Set(suppressedVenues.keys)
+        }
+    }
+
+    private func notifyActiveNoChanged() {
+        let names = activeNoVenueNames()
+        if lastNotifiedNoVenues == names { return }
+        lastNotifiedNoVenues = names
+        if !names.isEmpty {
+            logPresence("card: hiding saved No for [\(names.sorted().joined(separator: ", "))]")
+        }
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(name: .barFestActiveNoChanged, object: nil)
+        }
+    }
+
+    /// Clear a saved No when a precise fix is more than 40 m outside that venue.
+    private func clearSavedNoIfLeft40m(location: CLLocation, scored: [VenueScore]) {
+        let accuracy = location.horizontalAccuracy
+        guard accuracy > 0, accuracy <= 30 else { return }
+        let names = onEngineQueue { Array(suppressedVenues.keys) }
+        guard !names.isEmpty else { return }
+        var cleared: [String] = []
+        for name in names {
+            let edge: Double?
+            if let score = scored.first(where: { $0.name == name }) {
+                edge = score.edgeDistance
+            } else {
+                edge = distanceToFootprintEdge(
+                    named: name,
+                    latitude: location.coordinate.latitude,
+                    longitude: location.coordinate.longitude
+                )
+            }
+            if let edge, edge > 40 {
+                cleared.append(name)
+            }
+        }
+        guard !cleared.isEmpty else { return }
+        onEngineQueue {
+            for name in cleared {
+                suppressedVenues.removeValue(forKey: name)
+            }
+        }
+        persistSuppressedVenues()
+        notifyActiveNoChanged()
+        for name in cleared.sorted() {
+            logPresence("No cleared \(name) (left 40m)")
+        }
+    }
+
     /// Overnight stay → drop count, suppress visit, queue stop-counting alert.
     private func evaluateOvernightStopCounting() {
         pruneSuppressedVenuesLocked()
@@ -2215,6 +2302,7 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
         }
         suppressedVenues[venue] = Date()
         persistSuppressedVenues()
+        notifyActiveNoChanged()
         pendingStopCountingVenue = venue
         persistPendingStopCountingVenue()
         overnightAutoRemoveDayByVenue[venue] = today
@@ -2595,4 +2683,6 @@ protocol VenueLiveLocationEngineDelegate: AnyObject {
 extension Notification.Name {
     /// Posted on the main queue when overnight auto-remove sets `pendingStopCountingVenue`.
     static let barFestStopCountingPending = Notification.Name("barFestStopCountingPending")
+    /// Posted on the main queue when the saved "No" venue set changes.
+    static let barFestActiveNoChanged = Notification.Name("barFestActiveNoChanged")
 }

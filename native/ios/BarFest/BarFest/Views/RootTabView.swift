@@ -63,39 +63,8 @@ struct RootTabView: View {
         return locationAuth.canUseLocation
     }
 
-    /// Matches Activity's default list: any scoped bar with live or recent count.
-    private var hasActivityContent: Bool {
-        let names = Set(appModel.scopedVenues.map(\.name))
-        for name in names {
-            if (appModel.venueCounts[name] ?? 0) > 0 { return true }
-            if (appModel.recentWhileUsingCounts[name] ?? 0) > 0 { return true }
-        }
-        return false
-    }
-
     private var asksPresenceConfirm: Bool {
         locationAuth.canUseLocation && !(testMode.uiEnabled && testMode.useMockCheckIns)
-    }
-
-    /// Inside bars still waiting on a yes, no, or tap-away. Closest is first.
-    private var questionVenues: [String] {
-        appModel.insideVenueNames.filter { name in
-            if appModel.declinedPresenceVenues.contains(name) { return false }
-            if appModel.dismissedPresenceVenues.contains(name) { return false }
-            if appModel.confirmedPresenceVenue == name { return false }
-            if appModel.myWaitMinutes(for: name) != nil,
-               appModel.waitSummary(for: name).mode != .none {
-                return false
-            }
-            return true
-        }
-    }
-
-    private var showPresenceQuestion: Bool {
-        asksPresenceConfirm
-            && appModel.splashDidDismiss
-            && appModel.confirmedPresenceVenue == nil
-            && !questionVenues.isEmpty
     }
 
     var body: some View {
@@ -105,18 +74,6 @@ struct RootTabView: View {
                 // Hide tabs until launch tab is chosen so splash never reveals Activity then Deals.
                 .opacity(didApplyLaunchTab ? 1 : 0)
                 .accessibilityHidden(!didApplyLaunchTab)
-            if showPresenceQuestion {
-                Color.black.opacity(0.35)
-                    .ignoresSafeArea()
-                    .onTapGesture { dismissPresenceQuestion() }
-                PresenceConfirmCard(venueNames: questionVenues) { name in
-                    acceptPresenceAndShowActivity(name)
-                } onDeclineAll: {
-                    declinePresenceAndShowDeals(questionVenues)
-                }
-                .id(questionVenues.joined(separator: "|"))
-                .zIndex(2)
-            }
             if testMode.uiEnabled && testMode.useMockCheckIns && testMode.showMockWaitReport {
                 MockWaitReportOverlay(isPresented: $testMode.showMockWaitReport)
                     .zIndex(3)
@@ -146,37 +103,12 @@ struct RootTabView: View {
         }
     }
 
-    private func dismissPresenceQuestion() {
-        appModel.dismissPresenceQuestion(venues: questionVenues)
-    }
-
-    private func acceptPresenceAndShowActivity(_ name: String) {
-        appModel.acceptPresence(venue: name, otherInside: questionVenues)
-        launchChoseDealsForEmpty = false
-        selectedTab = .activities
-        DiagnosticLog.shared.append(
-            category: "system",
-            message: "Presence Yes → Activity venue=\(name)"
-        )
-    }
-
-    private func declinePresenceAndShowDeals(_ venues: [String]) {
-        appModel.declinePresence(venues: venues)
-        launchChoseDealsForEmpty = false
-        selectedTab = .deals
-        DiagnosticLog.shared.append(
-            category: "system",
-            message: "Presence No → Deals venues=\(venues.joined(separator: ","))"
-        )
-    }
-
     private func syncPresencePrompts() {
         VenueLiveLocationEngine.shared.setPresencePromptsEnabled(asksPresenceConfirm)
     }
 
-    /// First open → Activity. Later: no location or empty Activity (and not at a bar) → Deals;
-    /// at a bar with empty Activity → Activity so the presence question / wait card can show.
-    /// Runs under the splash when possible so the first visible tab is already correct.
+    /// First open → Activity. Later: no location → Deals; location allowed → Activity
+    /// (including quiet state). Runs under the splash when possible.
     private func applyLaunchTabIfNeeded() {
         guard !didApplyLaunchTab else { return }
 
@@ -202,34 +134,11 @@ struct RootTabView: View {
             return
         }
 
-        guard appModel.initialBootstrapFinished else { return }
-
-        if hasActivityContent {
-            selectedTab = .activities
-            didApplyLaunchTab = true
-            DiagnosticLog.shared.append(
-                category: "system",
-                message: "Launch tab=Activity reason=has-activity"
-            )
-            return
-        }
-
-        if !appModel.insideVenueNames.isEmpty {
-            selectedTab = .activities
-            didApplyLaunchTab = true
-            DiagnosticLog.shared.append(
-                category: "system",
-                message: "Launch tab=Activity reason=at-venue-empty-activity"
-            )
-            return
-        }
-
-        selectedTab = .deals
+        selectedTab = .activities
         didApplyLaunchTab = true
-        launchChoseDealsForEmpty = true
         DiagnosticLog.shared.append(
             category: "system",
-            message: "Launch tab=Deals reason=empty-activity"
+            message: "Launch tab=Activity reason=quiet-state"
         )
     }
 
@@ -256,7 +165,11 @@ struct RootTabView: View {
             }
             // Custom tabs only — no system TabView/UITabBar (avoids iOS liquid-glass remnant).
             ZStack {
-                tabPage(.activities) { ActivitiesView() }
+                tabPage(.activities) {
+                    ActivitiesView(onOpenChat: {
+                        self.select(.chat)
+                    })
+                }
                 tabPage(.deals) {
                     DealsView(searchFocusedForChrome: $dealsSearchFocused)
                 }

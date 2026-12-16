@@ -214,6 +214,136 @@ struct PresenceConfirmCard: View {
     }
 }
 
+/// Inline Activity presence card. Stays in the scroll content for the visit.
+struct PresenceInlineCard: View {
+    let venues: [String]
+    let confirmedVenue: String?
+    let waitAdded: Bool
+    let onAddWait: () -> Void
+    let onUpdateWait: () -> Void
+    let onNotHere: () -> Void
+    let onPick: (String) -> Void
+    let onNone: () -> Void
+    let onDismiss: () -> Void
+
+    private var severalUnpicked: Bool {
+        venues.count > 1 && confirmedVenue == nil
+    }
+
+    private var singleVenue: String? {
+        if let confirmedVenue { return confirmedVenue }
+        return venues.count == 1 ? venues.first : nil
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .top) {
+                VStack(alignment: .leading, spacing: 4) {
+                    if severalUnpicked {
+                        Text("Which bar are you at?")
+                            .font(.headline)
+                            .foregroundStyle(.white)
+                    } else if let venue = singleVenue {
+                        Text("You're at \(venue)")
+                            .font(.headline)
+                            .foregroundStyle(.white)
+                        Text("You're counted in the crowd")
+                            .font(.subheadline)
+                            .foregroundStyle(.white.opacity(0.7))
+                    }
+                }
+                Spacer(minLength: 8)
+                Button(action: onDismiss) {
+                    Image(systemName: "xmark")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white.opacity(0.55))
+                        .padding(6)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Dismiss")
+            }
+
+            if severalUnpicked {
+                ForEach(venues, id: \.self) { name in
+                    Button {
+                        onPick(name)
+                    } label: {
+                        Text(name)
+                            .font(.subheadline.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 12)
+                            .background(
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .fill(Color.white.opacity(0.1))
+                            )
+                            .foregroundStyle(.white)
+                    }
+                    .buttonStyle(.plain)
+                }
+                Button(action: onNone) {
+                    Text("None of these")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 12)
+                        .background(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .fill(Color.white.opacity(0.1))
+                        )
+                        .foregroundStyle(.white)
+                }
+                .buttonStyle(.plain)
+            } else if singleVenue != nil {
+                if waitAdded {
+                    HStack {
+                        Text("Wait time added")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white.opacity(0.85))
+                        Spacer(minLength: 8)
+                        Button("Update", action: onUpdateWait)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(Color.accentColor)
+                    }
+                } else {
+                    Button(action: onAddWait) {
+                        Text("Add wait time")
+                            .font(.subheadline.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 12)
+                            .background(
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .fill(Color.accentColor)
+                            )
+                            .foregroundStyle(.white)
+                    }
+                    .buttonStyle(.plain)
+                }
+                Button(action: onNotHere) {
+                    Text("Not here")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 12)
+                        .background(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .fill(Color.white.opacity(0.1))
+                        )
+                        .foregroundStyle(.white)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .fill(Color.white.opacity(0.07))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.06), lineWidth: 1)
+        )
+    }
+}
+
 /// Test Mode: same check-in card users see at a bar, with a bar picker for any mock venue.
 struct MockWaitReportOverlay: View {
     @EnvironmentObject private var appModel: AppModel

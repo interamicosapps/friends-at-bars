@@ -1,6 +1,8 @@
+import CoreLocation
 import SwiftUI
 
 struct ActivitiesView: View {
+    var onOpenChat: (() -> Void)? = nil
     @EnvironmentObject private var appModel: AppModel
     @ObservedObject private var testMode = TestModeStore.shared
     @ObservedObject private var locationAuth = LocationAuthorizationStore.shared
@@ -21,6 +23,10 @@ struct ActivitiesView: View {
     @State private var checkInRevealTask: Task<Void, Never>?
     @State private var feedbackContext: CatalogFeedbackContext?
     @State private var showNotCountedPlaces = false
+    @State private var loggedPresenceCardVisit = false
+    @State private var chatPreviewPosts: [ChatPost] = []
+    @State private var chatPreviewFetchedAt: Date?
+    @State private var chatPreviewLoading = false
 
     private var searchQuery: String {
         venueSearch.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -28,15 +34,128 @@ struct ActivitiesView: View {
 
     private var isSearching: Bool { !searchQuery.isEmpty }
 
-    private var priorityDeals: [CatalogListing] {
+    private var displayLocation: CLLocation? {
+        VenueLiveLocationEngine.shared.lastDisplayLocation(maxAge: 600)
+    }
+
+    private var tonightDeals: [CatalogListing] {
+        let loc = self.displayLocation
+        let venues = self.venuesByName
         let day = DayFilter.barNightToday.rawValue
-        return appModel.scopedListings
-            .filter { $0.priority > 0 }
-            .filter { $0.days_of_week.isEmpty || $0.days_of_week.contains(day) }
+        var pool = self.appModel.scopedListings.filter { listing in
+            listing.days_of_week.isEmpty || listing.days_of_week.contains(day)
+        }
+        if let areaFilter {
+            pool = pool.filter { $0.area == areaFilter }
+        }
+        let featured = pool.filter { $0.priority > 0 }.sorted { lhs, rhs in
+            if lhs.priority != rhs.priority { return lhs.priority < rhs.priority }
+            return lhs.venue_name < rhs.venue_name
+        }
+        let rest = pool.filter { $0.priority <= 0 }.sorted { lhs, rhs in
+            let ca = self.appModel.venueCounts[lhs.venue_name] ?? 0
+            let cb = self.appModel.venueCounts[rhs.venue_name] ?? 0
+            if ca != cb { return ca > cb }
+            if let loc,
+               let va = venues[lhs.venue_name],
+               let vb = venues[rhs.venue_name] {
+                let da = GeographyResolver.haversineMeters(
+                    lat1: loc.coordinate.latitude,
+                    lon1: loc.coordinate.longitude,
+                    lat2: va.latitude,
+                    lon2: va.longitude
+                )
+                let db = GeographyResolver.haversineMeters(
+                    lat1: loc.coordinate.latitude,
+                    lon1: loc.coordinate.longitude,
+                    lat2: vb.latitude,
+                    lon2: vb.longitude
+                )
+                if da != db { return da < db }
+            }
+            return lhs.venue_name < rhs.venue_name
+        }
+        return featured + rest
+    }
+
+    private var venuesByName: [String: CatalogVenue] {
+        Dictionary(self.appModel.scopedVenues.map { ($0.name, $0) }, uniquingKeysWith: { first, _ in first })
+    }
+
+    private var areaAccents: [String: Color] {
+        Dictionary(self.appModel.scopedAreas.map { ($0.long_name, $0.accentColor) }, uniquingKeysWith: { first, _ in first })
+    }
+
+    private var areaChipTitle: String? {
+        guard let areaFilter else { return nil }
+        return appModel.scopedAreas.first(where: { $0.long_name == areaFilter })?.short_name ?? areaFilter
+    }
+
+    private var isQuietState: Bool {
+        showBarAttendance && !isSearching && locationCards.isEmpty
+    }
+
+    private var nearbyBars: [(venue: CatalogVenue, meters: Double)] {
+        let loc = self.displayLocation
+        guard let loc else { return [] }
+        var pool = self.appModel.scopedVenues
+        if let areaFilter {
+            pool = pool.filter { $0.area == areaFilter }
+        }
+        return pool
+            .map { venue in
+                (
+                    venue,
+                    GeographyResolver.haversineMeters(
+                        lat1: loc.coordinate.latitude,
+                        lon1: loc.coordinate.longitude,
+                        lat2: venue.latitude,
+                        lon2: venue.longitude
+                    )
+                )
+            }
+            .sorted { $0.1 < $1.1 }
+            .prefix(5)
+            .map { $0 }
+    }
+
+    /// Top 3 scoped bars for tonight's bar weekday by peak typical avg_count.
+    private var usuallyBusyTonight: [(venueName: String, peakAvg: Double, slotMinutes: Int)] {
+        let weekday = DayFilter.barNightToday.rawValue
+        var names = Set(self.appModel.scopedVenues.map(\.name))
+        if let areaFilter {
+            names = Set(self.appModel.scopedVenues.filter { $0.area == areaFilter }.map(\.name))
+        }
+        let qualifying = self.appModel.typicalCrowdRows.filter { row in
+            row.sample_nights >= 3
+                && row.bar_weekday == weekday
+                && names.contains(row.venue_name)
+        }
+        var bestByVenue: [String: VenueTypicalCrowdRow] = [:]
+        for row in qualifying {
+            if let current = bestByVenue[row.venue_name] {
+                if row.avg_count > current.avg_count
+                    || (row.avg_count == current.avg_count && row.slot_minutes < current.slot_minutes) {
+                    bestByVenue[row.venue_name] = row
+                }
+            } else {
+                bestByVenue[row.venue_name] = row
+            }
+        }
+        return bestByVenue.values
             .sorted { lhs, rhs in
-                if lhs.priority != rhs.priority { return lhs.priority < rhs.priority }
+                if lhs.avg_count != rhs.avg_count { return lhs.avg_count > rhs.avg_count }
                 return lhs.venue_name < rhs.venue_name
             }
+            .prefix(3)
+            .map { (venueName: $0.venue_name, peakAvg: $0.avg_count, slotMinutes: $0.slot_minutes) }
+    }
+
+    private var canOpenChatPreview: Bool {
+        if testMode.uiEnabled && testMode.useMockCheckIns {
+            return testMode.simulateLocationAllowed
+        }
+        return locationAuth.canUseChatLocation
     }
 
     /// Default: locations with live attendance only. While searching: include zero-attendance matches.
@@ -90,11 +209,49 @@ struct ActivitiesView: View {
         locationAuth.canUseLocation && !(testMode.uiEnabled && testMode.useMockCheckIns)
     }
 
+    /// Inline card venues: inside, not saved-No, not never-count, not dismissed this visit.
+    private var presenceCardVenues: [String] {
+        let never = Set(VenueLiveLocationEngine.shared.neverCountList())
+        return appModel.insideVenueNames.filter { name in
+            if appModel.declinedPresenceVenues.contains(name) { return false }
+            if appModel.dismissedPresenceVenues.contains(name) { return false }
+            if never.contains(name) { return false }
+            return true
+        }
+    }
+
+    private var showPresenceInlineCard: Bool {
+        asksPresenceConfirm
+            && appModel.splashDidDismiss
+            && !presenceCardVenues.isEmpty
+    }
+
     var body: some View {
         NavigationStack {
             ZStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
+                    if showPresenceInlineCard {
+                        PresenceInlineCard(
+                            venues: presenceCardVenues,
+                            confirmedVenue: appModel.confirmedPresenceVenue.flatMap { name in
+                                presenceCardVenues.contains(name) ? name : nil
+                            },
+                            waitAdded: {
+                                let venue = appModel.confirmedPresenceVenue ?? presenceCardVenues.first ?? ""
+                                return appModel.myWaitMinutes(for: venue) != nil
+                                    && appModel.waitSummary(for: venue).mode != .none
+                            }(),
+                            onAddWait: { openPresenceWait(update: false) },
+                            onUpdateWait: { openPresenceWait(update: true) },
+                            onNotHere: { declinePresence(presenceCardVenues) },
+                            onPick: { acceptPresence($0) },
+                            onNone: { declinePresence(presenceCardVenues) },
+                            onDismiss: { dismissPresenceQuestion() }
+                        )
+                        .onAppear { logPresenceCardShownIfNeeded() }
+                    }
+
                     if testMode.useMockCheckIns {
                         HStack(spacing: 10) {
                             Text("Test Mode: showing mock headcounts")
@@ -123,7 +280,17 @@ struct ActivitiesView: View {
 
                     AlwaysLocationHint()
 
-                    PriorityDealsCarousel(items: priorityDeals)
+                    if !tonightDeals.isEmpty {
+                        TonightDealsCarousel(
+                            items: tonightDeals,
+                            venueCounts: appModel.venueCounts,
+                            displayLocation: displayLocation,
+                            venuesByName: venuesByName,
+                            areaAccents: areaAccents,
+                            areaTitle: areaChipTitle
+                        )
+                        .transition(.opacity)
+                    }
 
                     if showBarAttendance {
                         HorizontalChipScroll {
@@ -220,9 +387,35 @@ struct ActivitiesView: View {
                                 .padding(.vertical, 24)
                                 .dismissKeyboardOnTap()
                             } else {
-                                ActivitiesNoActivityEmptyState(areaName: areaFilter)
+                                ActivitiesNoActivityEmptyState(areaName: areaChipTitle)
                                     .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 36)
+                                    .padding(.top, 8)
+                                    .padding(.bottom, 4)
+
+                                if displayLocation != nil, !nearbyBars.isEmpty {
+                                    NearbyBarsSection(
+                                        bars: nearbyBars,
+                                        onOpen: { venue in
+                                            if let card = VenueLocationGrouping.card(
+                                                containing: venue,
+                                                in: self.appModel.scopedVenues
+                                            ) {
+                                                self.openVenue(card)
+                                            }
+                                        }
+                                    )
+                                }
+
+                                if !usuallyBusyTonight.isEmpty {
+                                    UsuallyBusyTonightSection(rows: usuallyBusyTonight)
+                                }
+
+                                if canOpenChatPreview, chatPreviewPosts.count >= 2 {
+                                    ChatPreviewSection(
+                                        posts: chatPreviewPosts,
+                                        onOpenChat: { self.onOpenChat?() }
+                                    )
+                                }
                             }
                         } else {
                             let maxCount = locationCards
@@ -289,7 +482,20 @@ struct ActivitiesView: View {
             .navigationDestination(isPresented: $showNotCountedPlaces) {
                 NotCountedPlacesView()
             }
-            .refreshable { await reload(fromPullToRefresh: true) }
+            .refreshable {
+                await self.reload(fromPullToRefresh: true)
+                await self.refreshChatPreview(force: true)
+            }
+            .onChange(of: isQuietState) { _, quiet in
+                if quiet {
+                    Task { await self.refreshChatPreview(force: false) }
+                }
+            }
+            .onAppear {
+                if self.isQuietState {
+                    Task { await self.refreshChatPreview(force: false) }
+                }
+            }
 
                 if waitPopupIsPresented {
                     Color.black.opacity(0.35)
@@ -343,7 +549,10 @@ struct ActivitiesView: View {
             .onChange(of: appModel.waitPromptEligible) { _, _ in
                 updateCheckInVisibility()
             }
-            .onChange(of: appModel.insideVenueNames) { _, _ in
+            .onChange(of: appModel.insideVenueNames) { _, names in
+                if names.isEmpty {
+                    loggedPresenceCardVisit = false
+                }
                 updateCheckInVisibility()
             }
             .onChange(of: appModel.confirmedPresenceVenue) { _, _ in
@@ -485,30 +694,53 @@ struct ActivitiesView: View {
         }
     }
 
-    /// Wait card only after Yes. The question itself is app-wide.
+    /// While Using wait popup is opened only from the inline presence card.
     private func updateWhileUsingCheckIn() {
-        guard showBarAttendance, appModel.splashDidDismiss, allowCheckInOverlay else {
-            showWaitCheckIn = false
-            return
-        }
-        guard let confirmed = appModel.confirmedPresenceVenue,
-              appModel.insideVenueNames.contains(confirmed) else {
-            showWaitCheckIn = false
-            return
-        }
-        if dismissedCheckInVenue == confirmed {
-            showWaitCheckIn = false
-            return
-        }
-        if appModel.myWaitMinutes(for: confirmed) != nil,
-           appModel.waitSummary(for: confirmed).mode != .none {
-            showWaitCheckIn = false
-            return
-        }
-        checkInSelectedVenue = confirmed
-        withAnimation(.easeOut(duration: 0.28)) {
-            showWaitCheckIn = true
-        }
+        showWaitCheckIn = false
+    }
+
+    private func logPresenceCardShownIfNeeded() {
+        guard !loggedPresenceCardVisit else { return }
+        guard let primary = presenceCardVenues.first else { return }
+        loggedPresenceCardVisit = true
+        let delta = VenueLiveLocationEngine.shared.millisecondsSinceDetectInside(venue: primary)
+        let deltaText = delta.map(String.init) ?? "nil"
+        DiagnosticLog.shared.append(
+            category: "location",
+            message: "confirm shown \(primary) detectToPromptMs=\(deltaText) candidates=\(presenceCardVenues.count)"
+        )
+    }
+
+    private func openPresenceWait(update: Bool) {
+        let venue = appModel.confirmedPresenceVenue.flatMap { name in
+            presenceCardVenues.contains(name) ? name : nil
+        } ?? presenceCardVenues.first
+        guard let venue else { return }
+        openManualWaitEditor(venueName: venue)
+        DiagnosticLog.shared.append(
+            category: "system",
+            message: update ? "Presence wait update venue=\(venue)" : "Presence wait add venue=\(venue)"
+        )
+    }
+
+    private func acceptPresence(_ name: String) {
+        appModel.acceptPresence(venue: name, otherInside: presenceCardVenues)
+        DiagnosticLog.shared.append(
+            category: "system",
+            message: "Presence Yes (stay on tab) venue=\(name)"
+        )
+    }
+
+    private func declinePresence(_ venues: [String]) {
+        appModel.declinePresence(venues: venues)
+        DiagnosticLog.shared.append(
+            category: "system",
+            message: "Presence No (stay on tab) venues=\(venues.joined(separator: ","))"
+        )
+    }
+
+    private func dismissPresenceQuestion() {
+        appModel.dismissPresenceQuestion(venues: presenceCardVenues)
     }
 
     /// After splash, pause so Activities is readable before the first unreported check-in card.
@@ -735,6 +967,91 @@ struct ActivitiesView: View {
             await appModel.refreshCatalog()
         }
         await appModel.refreshWaitTimes()
+        if isQuietState {
+            await refreshChatPreview(force: fromPullToRefresh)
+        }
+    }
+
+    private func refreshChatPreview(force: Bool) async {
+        guard canOpenChatPreview else {
+            chatPreviewPosts = []
+            return
+        }
+        if !force,
+           let chatPreviewFetchedAt,
+           Date().timeIntervalSince(chatPreviewFetchedAt) < 120 {
+            return
+        }
+        guard !chatPreviewLoading else { return }
+        chatPreviewLoading = true
+        defer { chatPreviewLoading = false }
+        do {
+            let useLocal = testMode.uiEnabled && testMode.useMockCheckIns
+            let raw: [ChatPost]
+            if useLocal {
+                raw = ChatClientModeration.filterVisible(
+                    TestChatStore.shared.feed(sort: "recent")
+                )
+            } else {
+                raw = ChatClientModeration.filterVisible(
+                    try await ChatService.fetchFeed(sort: "recent")
+                )
+            }
+            guard let geoId = appModel.resolvedGeography?.id else {
+                chatPreviewPosts = []
+                chatPreviewFetchedAt = Date()
+                return
+            }
+            let venueNames = Set(appModel.scopedVenues.map(\.name))
+            let filtered = raw.filter { post in
+                guard post.parent_id == nil else { return false }
+                if let postGeo = post.geography_id {
+                    return postGeo == geoId
+                }
+                if post.venue_name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    return false
+                }
+                return venueNames.contains(post.venue_name)
+            }
+            let areaScoped: [ChatPost]
+            if let areaFilter {
+                let names = Set(appModel.scopedVenues.filter { $0.area == areaFilter }.map(\.name))
+                areaScoped = filtered.filter { post in
+                    let venue = post.venue_name.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if venue.isEmpty { return true }
+                    return names.contains(post.venue_name)
+                }
+            } else {
+                areaScoped = filtered
+            }
+            let cutoff = Date().addingTimeInterval(-2 * 3600)
+            let recent = areaScoped.filter { post in
+                guard let date = Self.parseChatDate(post.created_at) else { return false }
+                return date >= cutoff
+            }
+            .sorted { lhs, rhs in
+                (Self.parseChatDate(lhs.created_at) ?? .distantPast)
+                    > (Self.parseChatDate(rhs.created_at) ?? .distantPast)
+            }
+            if recent.count >= 3 {
+                chatPreviewPosts = Array(recent.prefix(2))
+            } else {
+                chatPreviewPosts = []
+            }
+            chatPreviewFetchedAt = Date()
+        } catch {
+            chatPreviewPosts = []
+        }
+    }
+
+    private static func parseChatDate(_ iso: String) -> Date? {
+        let fractional = ISO8601DateFormatter()
+        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let date = fractional.date(from: iso) { return date }
+        if let date = ISO8601DateFormatter().date(from: iso) { return date }
+        return ISO8601DateFormatter().date(
+            from: iso.replacingOccurrences(of: "\\.\\d+", with: "", options: .regularExpression)
+        )
     }
 
     /// 0…1 relative to the busiest venue in the currently filtered list.
@@ -773,54 +1090,172 @@ private struct VenueBusynessMeter: View {
     }
 }
 
-/// Empty state when no bars currently have live attendance (optionally scoped to an area).
+/// Compact quiet-state line when no bars currently have live attendance.
 private struct ActivitiesNoActivityEmptyState: View {
     var areaName: String?
 
     private var message: String {
         if let areaName, !areaName.isEmpty {
-            return "No Activity in \(areaName)"
+            return "Quiet in \(areaName) so far tonight"
         }
-        return "No Activity Yet"
+        return "Quiet so far tonight"
     }
 
     var body: some View {
-        VStack(spacing: 18) {
-            SpilledCupGlyph()
-                .frame(width: 88, height: 72)
-                .foregroundStyle(.white)
-            Text(message)
-                .font(.title3.weight(.semibold))
-                .foregroundStyle(.white)
-                .multilineTextAlignment(.center)
-                .padding(.horizontal, 16)
-        }
-        .frame(maxWidth: .infinity)
-        .accessibilityElement(children: .combine)
+        Text(message)
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(.white.opacity(0.7))
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .accessibilityElement(children: .combine)
     }
 }
 
-/// Simple tipped-cup illustration inspired by the product empty state.
-private struct SpilledCupGlyph: View {
+private struct NearbyBarsSection: View {
+    let bars: [(venue: CatalogVenue, meters: Double)]
+    let onOpen: (CatalogVenue) -> Void
+
     var body: some View {
-        ZStack {
-            // Spill puddle
-            Capsule()
-                .fill(Color.white.opacity(0.9))
-                .frame(width: 52, height: 14)
-                .offset(x: 18, y: 26)
-            // Cup body (tipped)
-            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .strokeBorder(Color.white, lineWidth: 3)
-                .frame(width: 36, height: 44)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 4, style: .continuous)
-                        .strokeBorder(Color.white, lineWidth: 2.5)
-                        .frame(width: 22, height: 10)
-                        .offset(y: -22)
-                )
-                .rotationEffect(.degrees(-55))
-                .offset(x: -10, y: -2)
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Nearby bars")
+                .font(.caption.weight(.semibold))
+                .tracking(0.6)
+                .foregroundStyle(.white.opacity(0.55))
+            VStack(spacing: 0) {
+                ForEach(Array(bars.enumerated()), id: \.element.venue.id) { idx, row in
+                    Button {
+                        onOpen(row.venue)
+                    } label: {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(row.venue.name)
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.white)
+                                if !row.venue.area.isEmpty {
+                                    Text(row.venue.area)
+                                        .font(.caption2)
+                                        .foregroundStyle(.white.opacity(0.45))
+                                }
+                            }
+                            Spacer(minLength: 8)
+                            Text(USDistanceFormat.string(meters: row.meters))
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.white.opacity(0.7))
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 12)
+                    }
+                    .buttonStyle(.plain)
+                    if idx < bars.count - 1 {
+                        Rectangle()
+                            .fill(Color.white.opacity(0.06))
+                            .frame(height: 1)
+                            .padding(.leading, 14)
+                    }
+                }
+            }
+            .background(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(Color.white.opacity(0.07))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .strokeBorder(Color.white.opacity(0.06), lineWidth: 1)
+            )
         }
+        .padding(.top, 8)
+    }
+}
+
+private struct UsuallyBusyTonightSection: View {
+    let rows: [(venueName: String, peakAvg: Double, slotMinutes: Int)]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Usually busy tonight")
+                .font(.caption.weight(.semibold))
+                .tracking(0.6)
+                .foregroundStyle(.white.opacity(0.55))
+            VStack(spacing: 0) {
+                ForEach(Array(rows.enumerated()), id: \.element.venueName) { idx, row in
+                    HStack {
+                        Text(row.venueName)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white)
+                        Spacer(minLength: 8)
+                        Text("usually peaks ~\(LiveLocationService.typicalCrowdClock(slotMinutes: row.slotMinutes))")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.white.opacity(0.7))
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 12)
+                    if idx < rows.count - 1 {
+                        Rectangle()
+                            .fill(Color.white.opacity(0.06))
+                            .frame(height: 1)
+                            .padding(.leading, 14)
+                    }
+                }
+            }
+            .background(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(Color.white.opacity(0.07))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .strokeBorder(Color.white.opacity(0.06), lineWidth: 1)
+            )
+        }
+        .padding(.top, 8)
+    }
+}
+
+private struct ChatPreviewSection: View {
+    let posts: [ChatPost]
+    let onOpenChat: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("From the chat")
+                .font(.caption.weight(.semibold))
+                .tracking(0.6)
+                .foregroundStyle(.white.opacity(0.55))
+            VStack(alignment: .leading, spacing: 12) {
+                ForEach(posts) { post in
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(post.body)
+                            .font(.subheadline)
+                            .foregroundStyle(.white)
+                            .lineLimit(2)
+                        Text(relativeTime(post.created_at))
+                            .font(.caption2)
+                            .foregroundStyle(.white.opacity(0.45))
+                    }
+                }
+                Button("Open chat", action: onOpenChat)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Color.accentColor)
+            }
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(Color.white.opacity(0.07))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .strokeBorder(Color.white.opacity(0.06), lineWidth: 1)
+            )
+        }
+        .padding(.top, 8)
+    }
+
+    private func relativeTime(_ iso: String) -> String {
+        let fractional = ISO8601DateFormatter()
+        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let date = fractional.date(from: iso) ?? ISO8601DateFormatter().date(from: iso)
+        guard let date else { return "" }
+        let formatter = RelativeDateTimeFormatter()
+        formatter.unitsStyle = .abbreviated
+        return formatter.localizedString(for: date, relativeTo: Date())
     }
 }

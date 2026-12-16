@@ -47,12 +47,14 @@ private struct AppRootView: View {
         .onAppear {
             VenueLiveLocationEngine.shared.setAppIsActive(scenePhase == .active)
             if scenePhase == .active {
+                appModel.syncDeclinedPresenceFromEngine()
                 presentStopCountingPromptIfNeeded()
             }
         }
         .onChange(of: scenePhase) { _, phase in
             VenueLiveLocationEngine.shared.setAppIsActive(phase == .active)
             if phase == .active {
+                appModel.syncDeclinedPresenceFromEngine()
                 presentStopCountingPromptIfNeeded()
             }
         }
@@ -115,6 +117,8 @@ final class AppModel: ObservableObject {
     @Published var venueCounts: [String: Int] = [:]
     /// Distinct While Using App visitors per bar in the last 25 minutes.
     @Published var recentWhileUsingCounts: [String: Int] = [:]
+    /// Typical crowd rows fetched once per app open.
+    @Published var typicalCrowdRows: [VenueTypicalCrowdRow] = []
     @Published var wordPackReady = false
     @Published var lastVenueName: String?
     /// Venues currently in footprint ∪ 15 m buffer (closest center first).
@@ -141,6 +145,19 @@ final class AppModel: ObservableObject {
 
     private let locationBridge = LocationBridge()
     private let manualGeographyKey = "barfest_manual_geography_id"
+    private var activeNoObserver: NSObjectProtocol?
+
+    init() {
+        activeNoObserver = NotificationCenter.default.addObserver(
+            forName: .barFestActiveNoChanged,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.syncDeclinedPresenceFromEngine()
+            }
+        }
+    }
 
     /// Geography IDs the current catalog load exposes (active + non-test unless Test Mode).
     private var visibleGeographyIds: Set<UUID> {
@@ -219,8 +236,12 @@ final class AppModel: ObservableObject {
 
     private func resetPresenceAnswers() {
         confirmedPresenceVenue = nil
-        declinedPresenceVenues = []
         dismissedPresenceVenues = []
+    }
+
+    /// Engine is the source of truth for the presence card's saved "No" filter.
+    func syncDeclinedPresenceFromEngine() {
+        declinedPresenceVenues = VenueLiveLocationEngine.shared.activeNoVenueNames()
     }
 
     func markSplashDismissed() {
@@ -349,6 +370,7 @@ final class AppModel: ObservableObject {
     }
 
     func bootstrap() async {
+        syncDeclinedPresenceFromEngine()
         let t0 = CFAbsoluteTimeGetCurrent()
         DiagnosticLog.shared.append(
             category: "system",
@@ -415,6 +437,10 @@ final class AppModel: ObservableObject {
                 message: "Bootstrap refreshCatalog done t=\(String(format: "%.2fs", CFAbsoluteTimeGetCurrent() - t0)) venues=\(venues.count) listings=\(listings.count)"
             )
             logGeographyChange(source: "bootstrap", previousResolved: "—")
+        }
+
+        Task { @MainActor in
+            self.typicalCrowdRows = await LiveLocationService.venueTypicalCrowd()
         }
 
         DiagnosticLog.shared.append(
@@ -707,6 +733,15 @@ final class AppModel: ObservableObject {
             message: "headcount refresh begin source=\(source) authAlways=\(LocationAuthorizationStore.shared.isAuthorized) lastVenue=\(lastVenueName ?? "nil")"
         )
         await refreshCatalog()
+        self.refreshTypicalCrowdIfEmpty()
+    }
+
+    /// Retry typical crowd after a failed first fetch. Non-blocking.
+    private func refreshTypicalCrowdIfEmpty() {
+        guard self.typicalCrowdRows.isEmpty else { return }
+        Task { @MainActor in
+            self.typicalCrowdRows = await LiveLocationService.venueTypicalCrowd()
+        }
     }
 
     private func logHeadcountSnapshot(source: String) async {

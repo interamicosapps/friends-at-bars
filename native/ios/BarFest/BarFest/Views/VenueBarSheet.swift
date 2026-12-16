@@ -64,6 +64,21 @@ private struct VenueBarPage: View {
         return listings[index % listings.count]
     }
 
+    /// Best typical weekday/slot for this bar. Hidden until sample_nights >= 3.
+    private var typicalBusyLine: String? {
+        let rows = self.appModel.typicalCrowdRows.filter { row in
+            row.venue_name == self.venue.name && row.sample_nights >= 3
+        }
+        guard let best = rows.max(by: { lhs, rhs in
+            if lhs.avg_count != rhs.avg_count { return lhs.avg_count < rhs.avg_count }
+            if lhs.bar_weekday != rhs.bar_weekday { return lhs.bar_weekday > rhs.bar_weekday }
+            return lhs.slot_minutes > rhs.slot_minutes
+        }) else { return nil }
+        let weekday = DayFilter(rawValue: best.bar_weekday)?.label ?? "night"
+        let time = LiveLocationService.typicalCrowdClock(slotMinutes: best.slot_minutes)
+        return "Usually busiest \(weekday)s around \(time)"
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             VStack(alignment: .leading, spacing: 4) {
@@ -75,6 +90,11 @@ private struct VenueBarPage: View {
                         .foregroundStyle(.secondary)
                 }
                 WaitTimeLabel(summary: appModel.waitSummary(for: venue.name))
+                if let typicalBusyLine {
+                    Text(typicalBusyLine)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
             }
 
             if listings.isEmpty {

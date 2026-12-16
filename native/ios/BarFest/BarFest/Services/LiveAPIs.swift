@@ -366,6 +366,74 @@ enum LiveLocationService {
     }
 }
 
+struct VenueTypicalCrowdRow: Decodable, Hashable {
+    let venue_name: String
+    let bar_weekday: Int
+    let slot_minutes: Int
+    let avg_count: Double
+    let sample_nights: Int
+}
+
+extension LiveLocationService {
+    private static var typicalCrowdCache: [VenueTypicalCrowdRow]?
+    private static var typicalCrowdInFlight: Task<([VenueTypicalCrowdRow], Bool), Never>?
+
+    /// Typical crowd by bar-night weekday and 30-minute slot. Cached for this app open.
+    static func venueTypicalCrowd(weeks: Int = 8) async -> [VenueTypicalCrowdRow] {
+        if let typicalCrowdCache { return typicalCrowdCache }
+        if let typicalCrowdInFlight {
+            let result = await typicalCrowdInFlight.value
+            return result.0
+        }
+        let task = Task<([VenueTypicalCrowdRow], Bool), Never> {
+            do {
+                let rows: [VenueTypicalCrowdRow] = try await SupabaseClient.shared.rpcJSON(
+                    "venue_typical_crowd",
+                    params: ["p_weeks": weeks]
+                )
+                await MainActor.run {
+                    DiagnosticLog.shared.append(
+                        category: "location",
+                        message: "venueTypicalCrowd rows=\(rows.count) weeks=\(weeks)"
+                    )
+                }
+                return (rows, true)
+            } catch {
+                await MainActor.run {
+                    DiagnosticLog.shared.append(
+                        category: "location",
+                        message: "venueTypicalCrowd fetch failed: \(error.localizedDescription)",
+                        level: "error"
+                    )
+                }
+                return ([], false)
+            }
+        }
+        typicalCrowdInFlight = task
+        let result = await task.value
+        typicalCrowdInFlight = nil
+        if result.1 {
+            typicalCrowdCache = result.0
+        }
+        return result.0
+    }
+
+    /// Bar-night slots start at 04:00. 1170 → 11:30 PM.
+    static func typicalCrowdClock(slotMinutes: Int) -> String {
+        let total = ((4 * 60 + slotMinutes) % (24 * 60) + 24 * 60) % (24 * 60)
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "America/New_York") ?? .current
+        let start = calendar.startOfDay(for: Date())
+        let date = calendar.date(byAdding: .minute, value: total, to: start) ?? start
+        let formatter = DateFormatter()
+        formatter.calendar = calendar
+        formatter.timeZone = calendar.timeZone
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "h:mm a"
+        return formatter.string(from: date)
+    }
+}
+
 enum CheckInService {
     static func recent(limit: Int = 40) async throws -> [CheckInRow] {
         do {
