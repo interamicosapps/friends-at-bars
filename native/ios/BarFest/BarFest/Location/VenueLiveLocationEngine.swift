@@ -142,6 +142,9 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
     private var pendingStopCountingVenue: String?
     /// venue → yyyy-MM-dd (America/New_York) of last overnight auto-remove.
     private var overnightAutoRemoveDayByVenue: [String: String] = [:]
+    private var lastOvernightCheckLogKey: String?
+    private var lastOvernightCheckLogAt: Date?
+
 
     private override init() {
         super.init()
@@ -1536,11 +1539,16 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
         let venue = stickyVenue ?? exitCandidateVenue ?? "?"
         ShadowPresenceLab.shared.recordLive(event: "EXIT", venue: venue)
         logPresence("exit confirmed \(venue) [\(source)] - deactivating")
-        onEngineQueue {
+        let clearedNo: [String] = onEngineQueue {
+            let names = Array(suppressedVenues.keys).sorted()
             detectInsideAtMsByVenue.removeAll()
             suppressedVenues.removeAll()
             acceptedVenues.removeAll()
             dismissedVenues.removeAll()
+            return names
+        }
+        for name in clearedNo {
+            logPresence("No cleared \(name) (left)")
         }
         persistSuppressedVenues()
         publishConfirmedInside([])
@@ -1588,6 +1596,7 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
         }
         if becameActive {
             resumeContinuousUpdates(reason: "app-active")
+            logPresenceState()
         }
     }
 
@@ -1647,6 +1656,10 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
         }
         persistSuppressedVenues()
         logPresence("presence declined \(venues.joined(separator: ", "))")
+        for venue in venues {
+            let expires = now.addingTimeInterval(12 * 3600)
+            logPresence("No saved \(venue) expires=\(formatET(expires))")
+        }
         let written = onEngineQueue { lastWrittenVenue }
         if let written, venues.contains(written) {
             removeCountedPresence(venue: written, source: "declined")
@@ -1892,15 +1905,20 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
         } else if insideVenueSinceAt == nil {
             insideVenueSinceAt = Date()
         }
+        if let name = insideVenueName, let since = insideVenueSinceAt {
+            logPresence("inside-track restored \(name) since=\(formatET(since))")
+        }
     }
 
     private func pruneSuppressedVenuesLocked() {
         let cutoff = Date().addingTimeInterval(-12 * 3600)
-        let before = suppressedVenues.count
-        suppressedVenues = suppressedVenues.filter { $0.value >= cutoff }
-        if suppressedVenues.count != before {
-            persistSuppressedVenues()
+        let expired = suppressedVenues.filter { $0.value < cutoff }.map(\.key).sorted()
+        guard !expired.isEmpty else { return }
+        for name in expired {
+            suppressedVenues.removeValue(forKey: name)
+            logPresence("No expired \(name) (12h)")
         }
+        persistSuppressedVenues()
     }
 
     private func persistSuppressedVenues() {
@@ -1959,9 +1977,76 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
         )
     }
 
-    private func isNewYorkMorningHours(_ date: Date = Date()) -> Bool {
-        let hour = newYorkCalendar().component(.hour, from: date)
-        return hour >= 5 && hour < 11
+    private func formatET(_ date: Date?) -> String {
+        guard let date else { return "nil" }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(identifier: "America/New_York")
+        formatter.dateFormat = "MMM d h:mm a"
+        return "\(formatter.string(from: date)) ET"
+    }
+
+    private func mostRecentNewYorkFiveAM(now: Date = Date()) -> Date {
+        let cal = newYorkCalendar()
+        var parts = cal.dateComponents([.year, .month, .day], from: now)
+        parts.hour = 5
+        parts.minute = 0
+        parts.second = 0
+        parts.nanosecond = 0
+        let todayFive = cal.date(from: parts) ?? now
+        if now > todayFive {
+            return todayFive
+        }
+        return cal.date(byAdding: .day, value: -1, to: todayFive) ?? todayFive
+    }
+
+    private func logPresenceState() {
+        let snapshot: String = onEngineQueue {
+            pruneSuppressedVenuesLocked()
+            let sticky = stickyVenue ?? "nil"
+            let stickySince = formatET(stickySinceAt)
+            let inside = insideVenueName ?? "nil"
+            let insideSince = formatET(insideVenueSinceAt)
+            let noParts = suppressedVenues.keys.sorted().map { name -> String in
+                let until = (suppressedVenues[name] ?? Date()).addingTimeInterval(12 * 3600)
+                return "\(name) until \(formatET(until))"
+            }
+            let never = neverCountVenues.sorted().joined(separator: ", ")
+            let asked = askedStopCountingVenues.sorted().joined(separator: ", ")
+            let paused: String
+            if continuousUpdatesPaused, continuousPauseReason == .far {
+                paused = "far"
+            } else if continuousUpdatesPaused, continuousPauseReason == .stationary {
+                paused = "stationary"
+            } else {
+                paused = "no"
+            }
+            let doorstep = doorstepModeOn ? "on" : "off"
+            return "presence state: sticky=\(sticky) since=\(stickySince); inside=\(inside) since=\(insideSince); no=[\(noParts.joined(separator: ", "))]; neverCount=[\(never)]; asked=[\(asked)]; lastAsk=\(formatET(lastStopCountingAskAt)); pending=\(pendingStopCountingVenue ?? "nil"); gpsPaused=\(paused); doorstep=\(doorstep)"
+        }
+        logPresence(snapshot)
+    }
+
+    private func logOvernightCheck(key: String, line: String) {
+        let now = Date()
+        if lastOvernightCheckLogKey != key {
+            lastOvernightCheckLogKey = key
+            lastOvernightCheckLogAt = now
+            logPresence(line)
+            return
+        }
+        if let last = lastOvernightCheckLogAt, now.timeIntervalSince(last) < 600 {
+            return
+        }
+        lastOvernightCheckLogAt = now
+        logPresence(line)
+    }
+
+    private func skipOvernight(_ reason: String, venue: String, rateKey: String? = nil) {
+        logOvernightCheck(
+            key: "skip \(rateKey ?? reason) \(venue)",
+            line: "overnight check: skip \(reason) \(venue)"
+        )
     }
 
     private func updateInsideVenueTracking(location: CLLocation, scored: [VenueScore]) {
@@ -1973,9 +2058,11 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
                 insideVenueName = present.name
                 insideVenueSinceAt = Date()
                 persistInsideVenueTracking()
+                logPresence("inside-track set \(present.name) since=\(formatET(insideVenueSinceAt))")
             } else if insideVenueSinceAt == nil {
                 insideVenueSinceAt = Date()
                 persistInsideVenueTracking()
+                logPresence("inside-track set \(present.name) since=\(formatET(insideVenueSinceAt))")
             }
             return
         }
@@ -1991,18 +2078,19 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
         ) {
             edge = measured
         } else {
-            clearInsideVenueTracking()
+            clearInsideVenueTracking(venue: tracked, edgeMeters: 0)
             return
         }
         if edge > 15 {
-            clearInsideVenueTracking()
+            clearInsideVenueTracking(venue: tracked, edgeMeters: edge)
         }
     }
 
-    private func clearInsideVenueTracking() {
+    private func clearInsideVenueTracking(venue: String, edgeMeters: Double) {
         insideVenueName = nil
         insideVenueSinceAt = nil
         persistInsideVenueTracking()
+        logPresence("inside-track clear \(venue) edge=\(Int(edgeMeters))m")
     }
 
     private func persistInsideVenueTracking() {
@@ -2038,32 +2126,68 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
             guard let venue = insideVenueName, let since = insideVenueSinceAt else { return nil }
             return (venue, since)
         }()
-        guard let candidate = stickyCandidate ?? insideCandidate else { return }
+        guard let candidate = stickyCandidate ?? insideCandidate else {
+            skipOvernight("no-candidate", venue: "nil")
+            return
+        }
         let venue = candidate.venue
         let since = candidate.since
         let usingInsideOnly = stickyCandidate == nil
 
-        guard Date().timeIntervalSince(since) >= 2 * 3600 else { return }
-        guard isNewYorkMorningHours() else { return }
-        guard !neverCountVenues.contains(venue) else { return }
-        guard !askedStopCountingVenues.contains(venue) else { return }
-        if let lastAsk = lastStopCountingAskAt,
-           Date().timeIntervalSince(lastAsk) < 7 * 24 * 3600 {
+        let hours = Date().timeIntervalSince(since) / 3600
+        guard hours >= 2 else {
+            skipOvernight(String(format: "too-short %.1fh", hours), venue: venue, rateKey: "too-short")
             return
         }
+        let fiveAM = mostRecentNewYorkFiveAM()
+        guard since <= fiveAM else {
+            skipOvernight("not-spanning-5am", venue: venue)
+            return
+        }
+        guard !neverCountVenues.contains(venue) else {
+            skipOvernight("never-count", venue: venue)
+            return
+        }
+        guard !askedStopCountingVenues.contains(venue) else {
+            skipOvernight("already-asked", venue: venue)
+            return
+        }
+        if let lastAsk = lastStopCountingAskAt {
+            let remaining = 7 * 24 * 3600 - Date().timeIntervalSince(lastAsk)
+            if remaining > 0 {
+                let daysLeft = max(1, Int(ceil(remaining / (24 * 3600))))
+                skipOvernight("weekly-limit (\(daysLeft)d left)", venue: venue, rateKey: "weekly-limit")
+                return
+            }
+        }
         let today = newYorkDayString()
-        if overnightAutoRemoveDayByVenue[venue] == today { return }
-        if pendingStopCountingVenue == venue { return }
+        if overnightAutoRemoveDayByVenue[venue] == today {
+            skipOvernight("already-today", venue: venue)
+            return
+        }
+        if pendingStopCountingVenue == venue {
+            skipOvernight("pending", venue: venue)
+            return
+        }
 
         if usingInsideOnly {
-            guard let loc = lastKnownLocation,
-                  Date().timeIntervalSince(loc.timestamp) <= 120,
-                  isInsideFootprint(
-                      named: venue,
-                      latitude: loc.coordinate.latitude,
-                      longitude: loc.coordinate.longitude
-                  )
-            else { return }
+            guard let loc = lastKnownLocation else {
+                skipOvernight("no-fix", venue: venue)
+                return
+            }
+            let age = Int(Date().timeIntervalSince(loc.timestamp))
+            guard age <= 120 else {
+                skipOvernight("stale-fix \(age)s", venue: venue, rateKey: "stale-fix")
+                return
+            }
+            guard isInsideFootprint(
+                named: venue,
+                latitude: loc.coordinate.latitude,
+                longitude: loc.coordinate.longitude
+            ) else {
+                skipOvernight("not-inside-now", venue: venue)
+                return
+            }
         } else {
             let loc = lastKnownLocation
             let inside: Bool = {
@@ -2075,12 +2199,19 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
                 )
             }()
             let stillThere = stickyVenue == venue || inside || suppressedVenues[venue] != nil
-            guard stillThere else { return }
+            guard stillThere else {
+                skipOvernight("not-inside-now", venue: venue)
+                return
+            }
         }
 
         let written = lastWrittenVenue
         if written == venue {
             removeCountedPresence(venue: venue, source: "overnight")
+        }
+        let insideNames = confirmedInsideNames
+        if insideNames.contains(venue) {
+            publishConfirmedInside(insideNames.filter { $0 != venue })
         }
         suppressedVenues[venue] = Date()
         persistSuppressedVenues()
@@ -2090,6 +2221,7 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
         persistOvernightAutoRemoveDay()
         logPresence("overnight auto-remove \(venue)")
         ShadowPresenceLab.shared.noteFeed("overnight auto-remove \(venue)")
+        logOvernightCheck(key: "fired \(venue)", line: "overnight check: fired \(venue)")
         notifyStopCountingPending()
     }
 
