@@ -468,4 +468,8 @@ final class TonightDealsNotificationDelegate: NSObject, UNUserNotificationCenter
                 MainActor.assumeIsolated {
                     TonightDealsNotifier.shared.handleNotificationTap()
                 }
-            }
+            }
+        }
+        completionHandler()
+    }
+}
