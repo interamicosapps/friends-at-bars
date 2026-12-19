@@ -8,6 +8,12 @@ struct DealsView: View {
     @State private var venueSearch = ""
     @FocusState private var searchFocused: Bool
     @State private var feedbackContext: CatalogFeedbackContext?
+    @ObservedObject private var tonightDeals = TonightDealsNotifier.shared
+    @State private var tonightDealsBusy = false
+    @State private var showNotificationsDeniedAlert = false
+    @State private var tonightDealsConfirmation: String?
+
+    private static let tonightDealsOnMessage = "You'll get tonight's deals Thursday to Saturday at 7 PM."
 
     private static let dealGold = Color(red: 0.95, green: 0.72, blue: 0.28)
     private static let eventLilac = Color(red: 0.78, green: 0.58, blue: 0.95)
@@ -57,11 +63,43 @@ struct DealsView: View {
         NavigationStack {
             VStack(alignment: .leading, spacing: 0) {
                 filtersHeader
+                if showsTonightDealsCard {
+                    tonightDealsCard
+                }
                 if filteredListings.isEmpty {
                     emptyState
                 } else {
                     dealsList
                 }
+            }
+            .overlay(alignment: .bottom) {
+                if let message = tonightDealsConfirmation {
+                    Text(message)
+                        .font(.footnote.weight(.semibold))
+                        .multilineTextAlignment(.center)
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .background(Capsule().fill(Color(white: 0.18)))
+                        .padding(.horizontal)
+                        .padding(.bottom, 12)
+                        .transition(.opacity)
+                }
+            }
+            .animation(.easeOut(duration: 0.2), value: tonightDealsConfirmation)
+            .alert("Notifications are off", isPresented: $showNotificationsDeniedAlert) {
+                Button("Open Settings") {
+                    self.openNotificationSettings()
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Allow notifications for Bar Fest in Settings to get tonight's deals.")
+            }
+            .onChange(of: tonightDeals.dealsResetToken) { _, _ in
+                self.dayFilter = .barNightToday
+                self.areaFilter = nil
+                self.venueSearch = ""
+                self.searchFocused = false
             }
             .background(Color.black.ignoresSafeArea())
             .navigationBarTitleDisplayMode(.inline)
@@ -160,6 +198,8 @@ struct DealsView: View {
             } label: {
                 Text("Missing Deal?")
                     .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
                     .foregroundStyle(.white.opacity(0.85))
                     .padding(.horizontal, 10)
                     .padding(.vertical, 7)
@@ -168,7 +208,130 @@ struct DealsView: View {
             }
             .buttonStyle(.plain)
             dayFilterMenu
+            tonightDealsBell
         }
+    }
+
+    // MARK: - Tonight's deals opt-in
+
+    private var showsTonightDealsCard: Bool {
+        !tonightDeals.isFirstAppOpen
+            && !tonightDeals.cardDone
+            && !tonightDeals.isOn
+            && !searchFocused
+            && searchQuery.isEmpty
+    }
+
+    private var tonightDealsBell: some View {
+        Button {
+            self.toggleTonightDeals()
+        } label: {
+            Image(systemName: tonightDeals.isOn ? "bell.fill" : "bell")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(tonightDeals.isOn ? Self.dealGold : .white.opacity(0.85))
+                .frame(width: 30, height: 30)
+                .background(Color.white.opacity(0.1))
+                .clipShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .disabled(tonightDealsBusy)
+        .accessibilityLabel("Tonight's deals notification")
+        .accessibilityValue(tonightDeals.isOn ? "On" : "Off")
+    }
+
+    private var tonightDealsCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: "bell.badge")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Self.dealGold)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Get tonight's deals")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.white)
+                    Text("Thursday to Saturday at 7 PM.")
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.6))
+                }
+                Spacer(minLength: 0)
+            }
+            HStack(spacing: 8) {
+                Button {
+                    self.tonightDeals.markCardDone()
+                    self.turnOnTonightDeals()
+                } label: {
+                    Text("Turn on")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.black)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 7)
+                        .background(Self.dealGold)
+                        .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(tonightDealsBusy)
+                Button {
+                    self.tonightDeals.markCardDone()
+                } label: {
+                    Text("Not now")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white.opacity(0.85))
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 7)
+                        .background(Color.white.opacity(0.1))
+                        .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(12)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(Color.white.opacity(0.08))
+        )
+        .padding(.horizontal)
+        .padding(.bottom, 10)
+    }
+
+    private func toggleTonightDeals() {
+        if tonightDeals.isOn {
+            tonightDeals.turnOff()
+        } else {
+            turnOnTonightDeals()
+        }
+    }
+
+    /// Permission is requested here, only after a tap.
+    private func turnOnTonightDeals() {
+        guard !tonightDealsBusy else { return }
+        tonightDealsBusy = true
+        Task { @MainActor in
+            let granted = await self.tonightDeals.turnOn()
+            self.tonightDealsBusy = false
+            guard granted else {
+                self.showNotificationsDeniedAlert = true
+                return
+            }
+            self.appModel.rescheduleTonightDeals()
+            self.showTonightDealsConfirmation()
+        }
+    }
+
+    private func showTonightDealsConfirmation() {
+        let message = Self.tonightDealsOnMessage
+        tonightDealsConfirmation = message
+        UIAccessibility.post(notification: .announcement, argument: message)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
+            if self.tonightDealsConfirmation == message {
+                self.tonightDealsConfirmation = nil
+            }
+        }
+    }
+
+    private func openNotificationSettings() {
+        guard let url = URL(string: UIApplication.openNotificationSettingsURLString) else { return }
+        UIApplication.shared.open(url)
     }
 
     @ViewBuilder
@@ -367,6 +530,7 @@ struct DealsView: View {
         HStack(spacing: 5) {
             Text(dayFilter.label)
                 .font(.caption.weight(.semibold))
+                .lineLimit(1)
             Image(systemName: "chevron.down")
                 .font(.caption2.weight(.bold))
         }

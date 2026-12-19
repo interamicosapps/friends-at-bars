@@ -11,6 +11,8 @@ struct LogView: View {
     @State private var copyFlash: String?
     @State private var truthFlash: String?
     @State private var summaryExpanded = true
+    @State private var tonightTestStatus: String?
+    @State private var tonightTestSending = false
 
     private var filtered: [DiagnosticEntry] {
         let list = log.entries.reversed()
@@ -47,6 +49,10 @@ struct LogView: View {
                     truthRow
                         .padding(.horizontal)
                         .padding(.top, 8)
+                        .padding(.bottom, 4)
+
+                    tonightDealsTestRow
+                        .padding(.horizontal)
                         .padding(.bottom, 4)
                 }
 
@@ -272,6 +278,39 @@ struct LogView: View {
         .padding(10)
         .background(Color.white.opacity(0.06))
         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+
+    /// Test build only. Sends tonight's real text in 10 s without touching the saved setting or schedule.
+    private var tonightDealsTestRow: some View {
+        HStack(spacing: 8) {
+            Button {
+                self.sendTonightDealsTest()
+            } label: {
+                Text("Send test deals notification")
+                    .font(.caption2.weight(.semibold))
+            }
+            .buttonStyle(.bordered)
+            .disabled(tonightTestSending)
+            if let tonightTestStatus {
+                Text(tonightTestStatus)
+                    .font(.caption2)
+                    .foregroundStyle(.mint)
+                    .lineLimit(2)
+            }
+        }
+    }
+
+    private func sendTonightDealsTest() {
+        tonightTestSending = true
+        Task { @MainActor in
+            let status = await TonightDealsNotifier.shared.sendTestNotification(
+                listings: self.appModel.listings,
+                venues: self.appModel.venues,
+                geography: self.appModel.resolvedGeography
+            )
+            self.tonightTestSending = false
+            self.tonightTestStatus = status
+        }
     }
 
     private func truthButton(_ title: String, action: @escaping () -> Void) -> some View {

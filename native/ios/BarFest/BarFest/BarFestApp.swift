@@ -10,6 +10,8 @@ struct BarFestApp: App {
 
     init() {
         _ = DiagnosticLog.shared
+        UNUserNotificationCenter.current().delegate = TonightDealsNotificationDelegate.shared
+        _ = TonightDealsNotifier.shared
         Self.removeRetiredWaitNotifications()
         // Re-attach geofences / significant-location ASAP so a cold wake from a region
         // event can resume presence writes before the catalog finishes loading.
@@ -72,6 +74,7 @@ private struct AppRootView: View {
             if scenePhase == .active {
                 appModel.syncDeclinedPresenceFromEngine()
                 presentStopCountingPromptIfNeeded()
+                self.appModel.tonightDealsAppDidBecomeActive()
             }
         }
         .onChange(of: scenePhase) { _, phase in
@@ -79,7 +82,11 @@ private struct AppRootView: View {
             if phase == .active {
                 appModel.syncDeclinedPresenceFromEngine()
                 presentStopCountingPromptIfNeeded()
+                self.appModel.tonightDealsAppDidBecomeActive()
             }
+        }
+        .onChange(of: appModel.resolvedGeography?.id) { _, _ in
+            self.appModel.rescheduleTonightDeals()
         }
         .onReceive(NotificationCenter.default.publisher(for: .barFestStopCountingPending)) { _ in
             presentStopCountingPromptIfNeeded()
@@ -265,6 +272,20 @@ final class AppModel: ObservableObject {
     /// Engine is the source of truth for the presence card's saved "No" filter.
     func syncDeclinedPresenceFromEngine() {
         declinedPresenceVenues = VenueLiveLocationEngine.shared.activeNoVenueNames()
+    }
+
+    /// Rebuilds the Tonight's deals schedule. The notifier ignores this unless the app is active.
+    func rescheduleTonightDeals() {
+        TonightDealsNotifier.shared.reschedule(
+            listings: listings,
+            venues: venues,
+            geography: resolvedGeography
+        )
+    }
+
+    func tonightDealsAppDidBecomeActive() {
+        TonightDealsNotifier.shared.appDidBecomeActive()
+        rescheduleTonightDeals()
     }
 
     func markSplashDismissed() {
@@ -707,6 +728,7 @@ final class AppModel: ObservableObject {
             }
             locationBridge.updateVenues(venuesInVisibleGeographies)
             errorMessage = nil
+            rescheduleTonightDeals()
             await logCatalogDiagnostics(source: "refresh")
             await logHeadcountSnapshot(source: "refresh")
             await refreshWaitTimes()

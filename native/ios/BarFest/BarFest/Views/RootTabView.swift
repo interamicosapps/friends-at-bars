@@ -36,6 +36,7 @@ struct RootTabView: View {
     @ObservedObject private var testMode = TestModeStore.shared
     @ObservedObject private var locationAuth = LocationAuthorizationStore.shared
     @ObservedObject private var keyboard = KeyboardObserver.shared
+    @ObservedObject private var tonightDeals = TonightDealsNotifier.shared
     @State private var selectedTab: AppTab = .activities
     @State private var shakeTriggers: [AppTab: Int] = [:]
     @State private var dealsSearchFocused = false
@@ -101,6 +102,29 @@ struct RootTabView: View {
             applyLaunchTabIfNeeded()
             promoteToActivityIfDetectedAtVenue(names)
         }
+        .onChange(of: tonightDeals.openDealsRequest) { _, request in
+            guard request != nil else { return }
+            if !self.didApplyLaunchTab {
+                self.applyLaunchTabIfNeeded()
+            } else if let request = self.tonightDeals.consumeOpenDealsRequest() {
+                self.openDealsFromNotification(request)
+            }
+        }
+    }
+
+    /// A Tonight's deals tap beats every launch-tab rule and counts as the user picking a tab.
+    private func openDealsFromNotification(_ request: TonightDealsNotifier.OpenDealsRequest) {
+        KeyboardObserver.dismiss()
+        userPickedTab = true
+        launchChoseDealsForEmpty = false
+        selectedTab = .deals
+        didApplyLaunchTab = true
+        if request.coldLaunch {
+            DiagnosticLog.shared.append(
+                category: "system",
+                message: "Launch tab=Deals reason=tonight-notification"
+            )
+        }
     }
 
     private func syncPresencePrompts() {
@@ -111,6 +135,12 @@ struct RootTabView: View {
     /// (including quiet state). Runs under the splash when possible.
     private func applyLaunchTabIfNeeded() {
         guard !didApplyLaunchTab else { return }
+
+        if let request = tonightDeals.consumeOpenDealsRequest() {
+            UserDefaults.standard.set(true, forKey: Self.firstOpenKey)
+            openDealsFromNotification(request)
+            return
+        }
 
         let firstOpen = !UserDefaults.standard.bool(forKey: Self.firstOpenKey)
         if firstOpen {
