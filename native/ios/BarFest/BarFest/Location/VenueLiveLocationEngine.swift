@@ -148,6 +148,24 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
     private var lastNotifiedNoVenues: Set<String>?
     /// Logged "counted without asking" once per venue per visit.
     private var singleCandidateCountedLogged: Set<String> = []
+    /// Throttles for 1 Hz GPS: coordinate publish (10 s) and geofence refresh (60 s).
+    private var lastCoordinatePublishAtMs: TimeInterval = 0
+    private var lastGeofenceRefreshAtMs: TimeInterval = 0
+    /// Set when continuous GPS pauses or tracking stops; a callback gap only counts if this stayed false.
+    private var pausedSinceLastGpsCallback = false
+    private var continuousPausedAt: Date?
+    /// Previous fresh raw fix, for the two-consecutive-fixes driving check.
+    private var lastFreshFix: CLLocation?
+    /// Timestamp of the newer fix in the last driving pair. New check-ins wait 90 s after it.
+    private var lastDrivingAt: Date?
+    /// Dwell venue whose confirm is waiting on recent driving.
+    private var drivingHoldVenue: String?
+    private static let drivingSpeedMps: CLLocationSpeed = 7
+    private static let drivingPairMaxSeconds: TimeInterval = 15
+    private static let drivingMaxAccuracyMeters: CLLocationAccuracy = 50
+    private static let drivingCheckInHoldSeconds: TimeInterval = 90
+    /// A new "driving detected" line only after this long without a driving pair.
+    private static let drivingNewDriveSeconds: TimeInterval = 300
 
 
     private override init() {
@@ -155,7 +173,7 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
         queue.setSpecific(key: Self.engineQueueKey, value: Self.engineQueueToken)
         manager.delegate = self
         manager.desiredAccuracy = kCLLocationAccuracyHundredMeters
-        manager.distanceFilter = 25
+        manager.distanceFilter = kCLDistanceFilterNone
         manager.pausesLocationUpdatesAutomatically = false
         manager.activityType = .other
         if #available(iOS 11.0, *) {
@@ -171,6 +189,7 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
             stickySinceAt = Date()
         }
         loadDeviceOnlyPresencePrefs()
+        PresenceEnvironmentMonitor.shared.start()
     }
 
     /// Runs `work` on the engine queue without deadlocking when already on that queue.
@@ -336,6 +355,7 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
         if !isRunning {
             continuousUpdatesPaused = false
             continuousPauseReason = nil
+            continuousPausedAt = nil
             stopStationaryRegionMonitoring()
             manager.startUpdatingLocation()
             startWatchdog()
@@ -348,6 +368,7 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
         logPresence(
             "tracking ON mode=\(always ? "always" : "while-using") counted=\(always) accuracyAuth=\(accuracyNote) venues=\(venueCount) regions=\(manager.monitoredRegions.count) sticky=\(stickyVenue ?? "nil") pending=\(pendingWriteCount())"
         )
+        PresenceEnvironmentMonitor.shared.logSessionStart(manager: manager)
         flushPendingWrites(reason: "start")
     }
 
@@ -385,6 +406,8 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
         UserDefaults.standard.set(false, forKey: Keys.trackingEnabled)
         continuousUpdatesPaused = false
         continuousPauseReason = nil
+        continuousPausedAt = nil
+        onEngineQueue { self.pausedSinceLastGpsCallback = true }
         movementAnchor = nil
         movementAnchorAt = nil
         setDoorstepMode(on: false, venue: nil, reason: "stopTracking", edgeMeters: nil)
@@ -563,17 +586,10 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
 
     // MARK: - Adaptive accuracy / distance filter
 
-    /// Single source of truth for `manager.distanceFilter` (dwell > doorstep > accuracy mode).
+    /// Single source of truth for `manager.distanceFilter`. Always none while continuous GPS
+    /// runs, so iOS keeps delivering fixes in the background even when the user stands still.
     private func desiredDistanceFilter() -> CLLocationDistance {
-        let dwellPending: Bool = onEngineQueue {
-            dwellFastFollowEnabled
-                || (dwellVenue != nil
-                    && dwellFixCount >= 1
-                    && dwellFixCount < AppConfig.presenceDwellFixCount)
-        }
-        if dwellPending { return kCLDistanceFilterNone }
-        if doorstepModeOn { return 3 }
-        return highAccuracyMode ? 10 : 40
+        kCLDistanceFilterNone
     }
 
     private func applyDesiredDistanceFilter() {
@@ -597,7 +613,7 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
         applyDesiredDistanceFilter()
     }
 
-    /// Restores the distance filter via `desiredDistanceFilter()` (10/40, or doorstep/dwell if active).
+    /// Restores the distance filter via `desiredDistanceFilter()`.
     private func restoreDistanceFilterForAccuracyMode() {
         applyDesiredDistanceFilter()
     }
@@ -846,6 +862,8 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
         guard !continuousUpdatesPaused else { return }
         continuousUpdatesPaused = true
         continuousPauseReason = reason
+        continuousPausedAt = Date()
+        onEngineQueue { self.pausedSinceLastGpsCallback = true }
         DispatchQueue.main.async { [weak self] in
             self?.manager.stopUpdatingLocation()
         }
@@ -865,15 +883,18 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
 
     private func resumeContinuousUpdates(reason: String) {
         guard continuousUpdatesPaused else { return }
+        let pausedSeconds = continuousPausedAt.map { Int(Date().timeIntervalSince($0)) }
         continuousUpdatesPaused = false
         continuousPauseReason = nil
+        continuousPausedAt = nil
         continuousResumedAt = Date()
         stopStationaryRegionMonitoring()
         resetMovementAnchorToNow()
         DispatchQueue.main.async { [weak self] in
             self?.manager.startUpdatingLocation()
         }
-        logPresence("continuous GPS resume — \(reason)")
+        let pausedText = pausedSeconds.map { " paused=\($0)s" } ?? ""
+        logPresence("continuous GPS resume — \(reason)\(pausedText)")
         ShadowPresenceLab.shared.noteFeed("continuous GPS resume (\(reason))")
     }
 
@@ -912,9 +933,11 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
                 DispatchQueue.main.async { self.manager.requestLocation() }
             }
             let dwellRetry: CLLocation? = self.onEngineQueue {
+                // Also retries a dwell waiting on recent driving; processLocation applies the 90 s rule.
                 guard self.dwellVenue != nil,
                       self.dwellFixCount >= 1,
-                      self.dwellFixCount < AppConfig.presenceDwellFixCount,
+                      self.dwellFixCount < AppConfig.presenceDwellFixCount
+                        || self.drivingHoldVenue == self.dwellVenue,
                       let last = self.lastKnownLocation,
                       let anchor = self.dwellAnchorLocationTimestamp,
                       last.timestamp > anchor,
@@ -1057,6 +1080,10 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
     // MARK: - CLLocationManagerDelegate
 
     func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+        PresenceEnvironmentMonitor.shared.noteAuthorization(
+            manager.authorizationStatus,
+            precise: manager.accuracyAuthorization == .fullAccuracy
+        )
         adoptAuthorization(manager.authorizationStatus)
     }
 
@@ -1077,20 +1104,41 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
             try? startTracking()
         }
 
-        onEngineQueue {
-            lastKnownLocation = location
-            lastGpsCallbackAtMs = Date().timeIntervalSince1970 * 1000
-            gpsCallbackCount += 1
+        let callbackDate = Date()
+        let callbackMs = callbackDate.timeIntervalSince1970 * 1000
+        let callback: (gapMs: Double, pausedDuringGap: Bool, publish: Bool, refreshGeofences: Bool) = onEngineQueue {
+            let previousMs = self.lastGpsCallbackAtMs
+            let pausedDuringGap = self.pausedSinceLastGpsCallback || self.continuousUpdatesPaused
+            self.pausedSinceLastGpsCallback = self.continuousUpdatesPaused
+            self.lastKnownLocation = location
+            self.lastGpsCallbackAtMs = callbackMs
+            self.gpsCallbackCount += 1
+            let publish = callbackMs - self.lastCoordinatePublishAtMs >= 10_000
+            if publish { self.lastCoordinatePublishAtMs = callbackMs }
+            let refresh = self.gpsCallbackCount == 1 || callbackMs - self.lastGeofenceRefreshAtMs >= 60_000
+            if refresh { self.lastGeofenceRefreshAtMs = callbackMs }
+            return (previousMs > 0 ? callbackMs - previousMs : 0, pausedDuringGap, publish, refresh)
         }
 
-        let n = onEngineQueue { gpsCallbackCount }
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            self.eventDelegate?.engine(self, didUpdateCoordinate: location.coordinate)
+        if callback.gapMs >= 60_000, !callback.pausedDuringGap,
+           manager.authorizationStatus == .authorizedAlways {
+            logPresence("GPS gap \(Int(callback.gapMs / 1000))s (not paused)", level: "warn")
         }
 
-        if manager.authorizationStatus == .authorizedAlways && (n == 1 || n % 8 == 0) {
+        if callback.publish {
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.eventDelegate?.engine(self, didUpdateCoordinate: location.coordinate)
+            }
+        }
+
+        if manager.authorizationStatus == .authorizedAlways && callback.refreshGeofences {
             refreshMonitoredRegions(reason: "gps")
+        }
+
+        let fresh = callbackDate.timeIntervalSince(location.timestamp) <= 30
+        if fresh {
+            evaluateDriving(location)
         }
 
         let now = Date().timeIntervalSince1970 * 1000
@@ -1099,10 +1147,77 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
             lastProcessTime = now
             return true
         }
+
+        if let summary = PresenceDiagnostics.shared.recordGpsCallback(
+            accuracy: location.horizontalAccuracy,
+            speed: location.speed,
+            fresh: fresh,
+            processed: shouldProcess,
+            gapSeconds: callback.pausedDuringGap ? 0 : callback.gapMs / 1000,
+            now: callbackDate
+        ) {
+            logGpsSummary(summary, location: location)
+        }
+
         guard shouldProcess else { return }
 
         processLocation(location, force: false, source: "gps")
         flushPendingWrites(reason: "gps")
+    }
+
+    // MARK: - Driving
+
+    /// Driving = two consecutive fresh fixes ≤15 s apart, both ≤50 m accuracy and ≥7 m/s.
+    private func evaluateDriving(_ location: CLLocation) {
+        let newDrive: Bool = onEngineQueue {
+            let previous = self.lastFreshFix
+            self.lastFreshFix = location
+            guard Self.isDrivingFix(location), let previous, Self.isDrivingFix(previous) else { return false }
+            let apart = location.timestamp.timeIntervalSince(previous.timestamp)
+            guard apart > 0, apart <= Self.drivingPairMaxSeconds else { return false }
+            let isNew = self.lastDrivingAt.map {
+                location.timestamp.timeIntervalSince($0) > Self.drivingNewDriveSeconds
+            } ?? true
+            self.lastDrivingAt = location.timestamp
+            return isNew
+        }
+        if newDrive {
+            let mph = Int((location.speed * 2.23694).rounded())
+            logPresence("driving detected speed=\(Int(location.speed.rounded()))m/s (\(mph)mph)")
+        }
+    }
+
+    private static func isDrivingFix(_ location: CLLocation) -> Bool {
+        location.horizontalAccuracy > 0
+            && location.horizontalAccuracy <= drivingMaxAccuracyMeters
+            && location.speed >= drivingSpeedMps
+    }
+
+    /// Seconds a NEW check-in at `venue` must still wait after driving; nil when it may confirm.
+    private func drivingHoldSecondsLeft(for venue: String) -> Int? {
+        guard stickyVenue != venue else { return nil }
+        return onEngineQueue {
+            guard let drove = self.lastDrivingAt else { return nil }
+            let left = Self.drivingCheckInHoldSeconds - Date().timeIntervalSince(drove)
+            return left > 0 ? Int(left.rounded(.up)) : nil
+        }
+    }
+
+    private func logGpsSummary(_ summary: PresenceDiagnostics.GpsSummary, location: CLLocation) {
+        let scored = scoreVenues(
+            latitude: location.coordinate.latitude,
+            longitude: location.coordinate.longitude
+        )
+        let nearest = scored.first
+        let accuracyText = [summary.accuracyBest, summary.accuracyMedian, summary.accuracyWorst]
+            .map { value in value.map { "\($0)" } ?? "-" }
+            .joined(separator: "/")
+        let speedText = summary.maxSpeed.map { "\(Int($0.rounded()))m/s" } ?? "-"
+        let edgeText = nearest.map { "\(Int($0.edgeDistance))m" } ?? "-"
+        let mode = highAccuracyMode ? "near/high" : "far/coarse"
+        logPresence(
+            "gps summary: fixes=\(summary.fixes) processed=\(summary.processed) throttled=\(summary.throttled) stale=\(summary.stale) longestGap=\(summary.longestGapSeconds)s accuracy=\(accuracyText)m maxSpeed=\(speedText) nearest=\(nearest?.name ?? "-") edge=\(edgeText) accuracyMode=\(mode)"
+        )
     }
 
     func locationManager(_ manager: CLLocationManager, didEnterRegion region: CLRegion) {
@@ -1204,6 +1319,14 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
             return
         }
 
+        let traceLines = PresenceDiagnostics.shared.updateVisitTraces(
+            scores: scored.map { (name: $0.name, edge: $0.edgeDistance, inside: $0.inside) },
+            now: Date()
+        )
+        for line in traceLines {
+            logPresence(line.message, level: line.level)
+        }
+
         defer { evaluateOvernightStopCounting() }
         updateInsideVenueTracking(location: location, scored: scored)
         clearSavedNoIfLeft40m(location: location, scored: scored)
@@ -1228,16 +1351,38 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
             clearExitCandidate()
             leftPolygonPendingExit = false
             let fixTimestamp = location.timestamp
-            let dwellState = onEngineQueue { () -> (ready: Bool, count: Int) in
-                if dwellVenue != present.name {
-                    dwellVenue = present.name
-                    dwellFixCount = 1
-                    dwellAnchorLocationTimestamp = fixTimestamp
-                    dwellFastFollowEnabled = false
+            let dwellState = onEngineQueue { () -> (ready: Bool, count: Int, resetVenue: String?, resetCount: Int) in
+                var resetVenue: String?
+                var resetCount = 0
+                if self.dwellVenue != present.name {
+                    if let previous = self.dwellVenue, self.isPendingDwellLocked(previous) {
+                        resetVenue = previous
+                        resetCount = self.dwellFixCount
+                    }
+                    self.dwellVenue = present.name
+                    self.dwellFixCount = 1
+                    self.dwellAnchorLocationTimestamp = fixTimestamp
+                    self.dwellFastFollowEnabled = false
+                    self.drivingHoldVenue = nil
                 } else {
-                    dwellFixCount += 1
+                    self.dwellFixCount += 1
                 }
-                return (dwellFixCount >= AppConfig.presenceDwellFixCount, dwellFixCount)
+                return (
+                    self.dwellFixCount >= AppConfig.presenceDwellFixCount,
+                    self.dwellFixCount,
+                    resetVenue,
+                    resetCount
+                )
+            }
+            if let resetVenue = dwellState.resetVenue {
+                let edge = scored.first(where: { $0.name == resetVenue })?.edgeDistance
+                logDwellReset(
+                    venue: resetVenue,
+                    fixes: dwellState.resetCount,
+                    edge: edge,
+                    accuracy: accuracy,
+                    reason: "switched to \(present.name)"
+                )
             }
             if !dwellState.ready {
                 logPresence(
@@ -1249,21 +1394,34 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
                 return
             }
 
+            if let waitSeconds = drivingHoldSecondsLeft(for: present.name) {
+                onEngineQueue { self.drivingHoldVenue = present.name }
+                if PresenceDiagnostics.shared.noteDrivingHold(venue: present.name) {
+                    logPresence(
+                        "check-in waiting \(present.name) - recent driving, \(waitSeconds)s left (dwell \(dwellState.count)) [\(source)]"
+                    )
+                }
+                return
+            }
+
             onEngineQueue {
-                dwellFastFollowEnabled = false
-                dwellAnchorLocationTimestamp = nil
+                self.dwellFastFollowEnabled = false
+                self.dwellAnchorLocationTimestamp = nil
+                self.drivingHoldVenue = nil
             }
             restoreDistanceFilterForAccuracyMode()
 
+            PresenceDiagnostics.shared.noteConfirmed(venue: present.name, at: Date())
             noteDetectInside(name: present.name, candidates: insidePolygon.count)
             publishConfirmedInside(insidePolygon.map(\.name))
-            setSticky(present.name)
+            setSticky(present.name, reason: "confirmed[\(source)]")
             let gate = presenceWriteGate(for: present.name)
             if gate == .suppressed {
                 suppressActiveWrite(venue: present.name, source: source)
                 return
             }
             if gate == .hold {
+                PresenceDiagnostics.shared.noteHeldForConfirm(venue: present.name)
                 logPresence("presence held for confirm \(present.name)")
                 return
             }
@@ -1277,11 +1435,30 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
                     venueChanged: writeDecision.changed
                 )
             } else {
-                logPresence("presence ok \(present.name) - heartbeat not due yet")
+                PresenceDiagnostics.shared.noteCounted(venue: present.name)
+                logRepeat(
+                    type: "presence-ok",
+                    venue: present.name,
+                    "presence ok \(present.name) - heartbeat not due yet"
+                )
             }
             return
         }
 
+        let pendingDwell: (venue: String, count: Int)? = onEngineQueue {
+            guard let venue = self.dwellVenue, self.isPendingDwellLocked(venue) else { return nil }
+            return (venue, self.dwellFixCount)
+        }
+        if let pendingDwell {
+            let edge = scored.first(where: { $0.name == pendingDwell.venue })?.edgeDistance
+            logDwellReset(
+                venue: pendingDwell.venue,
+                fixes: pendingDwell.count,
+                edge: edge,
+                accuracy: accuracy,
+                reason: "outside polygon"
+            )
+        }
         resetDwell()
 
         // Outside all polygons — sticky / buffer handling.
@@ -1333,14 +1510,38 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
 
         // No sticky: approaching buffer only (wait-prompt proximity already updated).
         if let near = inZone.first {
-            logPresence(
+            logRepeat(
+                type: "buffer-zone",
+                venue: near.name,
                 "buffer zone \(near.name) edge=\(Int(near.edgeDistance))m (not inside polygon) [\(source)]"
             )
         } else if nearest.centerDistance < approachRadiusM {
-            logPresence(
+            logRepeat(
+                type: "approach-zone",
+                venue: nearest.name,
                 "approach zone \(nearest.name) center=\(Int(nearest.centerDistance))m edge=\(Int(nearest.edgeDistance))m [\(source)]"
             )
         }
+    }
+
+    /// Dwell started but not confirmed (or confirmed and waiting on driving). Engine queue only.
+    private func isPendingDwellLocked(_ venue: String) -> Bool {
+        dwellFixCount > 0
+            && (dwellFixCount < AppConfig.presenceDwellFixCount || drivingHoldVenue == venue)
+    }
+
+    private func logDwellReset(venue: String, fixes: Int, edge: Double?, accuracy: Double, reason: String) {
+        PresenceDiagnostics.shared.noteDwellReset(venue: venue)
+        let edgeText = edge.map { "\(Int($0))m" } ?? "-"
+        logPresence(
+            "dwell reset \(venue) fixes=\(fixes)/\(AppConfig.presenceDwellFixCount) edge=\(edgeText) +/-\(Int(accuracy))m (\(reason))"
+        )
+    }
+
+    /// Repeated status lines: at most once per 60 s per venue and type; a type change always logs.
+    private func logRepeat(type: String, venue: String, _ message: String) {
+        guard PresenceDiagnostics.shared.shouldLogRepeat(type: type, venue: venue) else { return }
+        logPresence(message)
     }
 
     private struct VenueScore {
@@ -1495,10 +1696,11 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
 
     private func resetDwell() {
         onEngineQueue {
-            dwellVenue = nil
-            dwellFixCount = 0
-            dwellAnchorLocationTimestamp = nil
-            dwellFastFollowEnabled = false
+            self.dwellVenue = nil
+            self.dwellFixCount = 0
+            self.dwellAnchorLocationTimestamp = nil
+            self.dwellFastFollowEnabled = false
+            self.drivingHoldVenue = nil
         }
         restoreDistanceFilterForAccuracyMode()
     }
@@ -1762,7 +1964,9 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
     }
 
     private func suppressActiveWrite(venue: String, source: String) {
-        logPresence("presence suppressed \(venue) [\(source)]")
+        let neverCount = onEngineQueue { self.neverCountVenues.contains(venue) }
+        PresenceDiagnostics.shared.noteSuppressed(venue: venue, neverCount: neverCount)
+        logRepeat(type: "presence-suppressed", venue: venue, "presence suppressed \(venue) [\(source)]")
         let written = onEngineQueue { lastWrittenVenue }
         guard written == venue else { return }
         removeCountedPresence(venue: venue, source: source)
@@ -1796,7 +2000,7 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
         }
         let decision = shouldUpsert(venue: venue, force: force)
         guard decision.write else {
-            logPresence("presence ok \(venue) - heartbeat not due yet [\(source)]")
+            logRepeat(type: "presence-ok", venue: venue, "presence ok \(venue) - heartbeat not due yet [\(source)]")
             return
         }
         performUpsert(
@@ -1815,13 +2019,17 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
             return
         }
         logPresence("visit expire[\(source)] \(venueName)")
+        let startedAt = Date()
         api.expirePresenceVisit(userId: userId, venueName: venueName) { [weak self] result in
             guard let self else { return }
             switch result {
             case .success:
-                self.logPresence("visit expired[\(source)] \(venueName)")
+                self.logPresence(
+                    "visit expired[\(source)] \(venueName) rt=\(Self.elapsedMs(since: startedAt))ms queued=\(self.pendingWriteCount())"
+                )
                 self.emitDidWrite(action: "visit-expire", venue: venueName)
             case .failure(let err):
+                self.logUploadFailure(action: "visit-expire", venue: venueName, source: source, startedAt: startedAt)
                 self.notifyWriteError(err)
             }
         }
@@ -1879,8 +2087,9 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
         }
     }
 
-    private func setSticky(_ venue: String) {
+    private func setSticky(_ venue: String, reason: String) {
         if stickyVenue != venue {
+            logPresence("sticky set \(venue) (\(reason))")
             stickySinceAt = Date()
             UserDefaults.standard.set(stickySinceAt, forKey: Keys.stickySinceAt)
         } else if stickySinceAt == nil {
@@ -1895,8 +2104,9 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
     }
 
     private func clearSticky(reason: String) {
-        if stickyVenue != nil {
-            logPresence("sticky cleared (\(reason)) was=\(stickyVenue ?? "nil")")
+        if let venue = stickyVenue {
+            let visitText = stickySinceAt.map { " visit=\(Self.durationText(Date().timeIntervalSince($0)))" } ?? ""
+            logPresence("sticky cleared (\(reason)) was=\(venue)\(visitText)")
         }
         stickyVenue = nil
         stickySinceAt = nil
@@ -2032,9 +2242,12 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
         return cal.date(byAdding: .day, value: -1, to: todayFive) ?? todayFive
     }
 
-    private func logPresenceState() {
+    /// `prune: false` keeps the line read-only (used when entering the background).
+    func logPresenceState(prune: Bool = true) {
         let snapshot: String = onEngineQueue {
-            pruneSuppressedVenuesLocked()
+            if prune {
+                pruneSuppressedVenuesLocked()
+            }
             let sticky = stickyVenue ?? "nil"
             let stickySince = formatET(stickySinceAt)
             let inside = insideVenueName ?? "nil"
@@ -2054,7 +2267,18 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
                 paused = "no"
             }
             let doorstep = doorstepModeOn ? "on" : "off"
-            return "presence state: sticky=\(sticky) since=\(stickySince); inside=\(inside) since=\(insideSince); no=[\(noParts.joined(separator: ", "))]; neverCount=[\(never)]; asked=[\(asked)]; lastAsk=\(formatET(lastStopCountingAskAt)); pending=\(pendingStopCountingVenue ?? "nil"); gpsPaused=\(paused); doorstep=\(doorstep)"
+            let now = Date()
+            let lastFix: String
+            if let fix = self.lastKnownLocation {
+                let speed = fix.speed >= 0 ? "\(Int(fix.speed.rounded()))m/s" : "-"
+                lastFix = "age=\(Int(now.timeIntervalSince(fix.timestamp)))s acc=\(Int(fix.horizontalAccuracy))m speed=\(speed)"
+            } else {
+                lastFix = "none"
+            }
+            let sinceDriving = self.lastDrivingAt.map { "\(Int(now.timeIntervalSince($0)))s" } ?? "never"
+            let dwell = self.dwellVenue.map { "\($0) \(self.dwellFixCount)/\(AppConfig.presenceDwellFixCount)" } ?? "nil"
+            let pausedFor = self.continuousPausedAt.map { "\(Int(now.timeIntervalSince($0)))s" } ?? "0s"
+            return "presence state: sticky=\(sticky) since=\(stickySince); inside=\(inside) since=\(insideSince); no=[\(noParts.joined(separator: ", "))]; neverCount=[\(never)]; asked=[\(asked)]; lastAsk=\(formatET(lastStopCountingAskAt)); pending=\(pendingStopCountingVenue ?? "nil"); gpsPaused=\(paused); doorstep=\(doorstep); lastFix=\(lastFix); sinceDriving=\(sinceDriving); dwell=\(dwell); queued=\(self.pendingWriteCount()); pausedFor=\(pausedFor)"
         }
         logPresence(snapshot)
     }
@@ -2485,6 +2709,7 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
             return
         }
         logPresence("visit write start[\(source)] \(venueName)")
+        let startedAt = Date()
         api.upsertPresenceVisit(
             userId: userId,
             venueName: venueName,
@@ -2502,14 +2727,16 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
                     self.lastWrittenVenue = venueName
                     self.lastWriteAtMs = Date().timeIntervalSince1970 * 1000
                 }
-                self.setSticky(venueName)
+                self.setSticky(venueName, reason: "visit-ok")
                 var line = "visit ok[\(source)] \(venueName)"
                 if venueChanged, let ms = self.millisecondsSinceDetectInside(venue: venueName) {
                     line += " detectToWriteMs=\(ms)"
                 }
+                line += self.uploadStatsText(venue: venueName, startedAt: startedAt)
                 self.logPresence(line)
                 self.emitDidWrite(action: "visit", venue: venueName)
             case .failure(let err):
+                self.logUploadFailure(action: "visit", venue: venueName, source: source, startedAt: startedAt)
                 self.notifyWriteError(err)
             }
         }
@@ -2545,6 +2772,7 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
             completion?(false)
             return
         }
+        let startedAt = Date()
         api.upsertLiveLocation(
             userId: userId,
             venueName: venueName,
@@ -2563,15 +2791,17 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
                     self.lastWriteAtMs = Date().timeIntervalSince1970 * 1000
                     self.lastSuccessfulUpsertAtByVenue[venueName] = Date()
                 }
-                self.setSticky(venueName)
+                self.setSticky(venueName, reason: "upsert-ok")
                 var line = "upsert ok[\(source)] \(venueName) sticky=ON"
                 if venueChanged, let ms = self.millisecondsSinceDetectInside(venue: venueName) {
                     line += " detectToWriteMs=\(ms)"
                 }
+                line += self.uploadStatsText(venue: venueName, startedAt: startedAt)
                 self.logPresence(line)
                 self.emitDidWrite(action: "upsert", venue: venueName)
                 completion?(true)
             case .failure(let err):
+                self.logUploadFailure(action: "upsert", venue: venueName, source: source, startedAt: startedAt)
                 self.notifyWriteError(err)
                 completion?(false)
             }
@@ -2584,18 +2814,52 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
             return
         }
         logPresence("deactivate[\(source)]")
+        let startedAt = Date()
+        let venue = onEngineQueue { self.lastWrittenVenue } ?? stickyVenue ?? "-"
         api.deactivateLiveLocation(userId: userId) { [weak self] result in
             guard let self else { return }
             switch result {
             case .success:
-                self.logPresence("deactivate ok[\(source)]")
+                self.logPresence(
+                    "deactivate ok[\(source)] venue=\(venue) rt=\(Self.elapsedMs(since: startedAt))ms queued=\(self.pendingWriteCount())"
+                )
                 self.emitDidWrite(action: "deactivate", venue: nil)
                 completion?(true)
             case .failure(let err):
+                self.logUploadFailure(action: "deactivate", venue: venue, source: source, startedAt: startedAt)
                 self.notifyWriteError(err)
                 completion?(false)
             }
         }
+    }
+
+    /// " rt=…ms firstInsideToUpload=…s queued=N" for a successful upload; also marks the visit trace.
+    private func uploadStatsText(venue: String, startedAt: Date) -> String {
+        let firstInside = PresenceDiagnostics.shared.noteUploaded(venue: venue, at: Date())
+        let firstInsideText = firstInside.map { "\($0)s" } ?? "-"
+        return " rt=\(Self.elapsedMs(since: startedAt))ms firstInsideToUpload=\(firstInsideText) queued=\(pendingWriteCount())"
+    }
+
+    private func logUploadFailure(action: String, venue: String, source: String, startedAt: Date) {
+        PresenceDiagnostics.shared.noteUploadFailed(venue: venue)
+        logPresence(
+            "upload failed action=\(action) venue=\(venue) rt=\(Self.elapsedMs(since: startedAt))ms queued=\(pendingWriteCount()) [\(source)]",
+            level: "warn"
+        )
+    }
+
+    private static func elapsedMs(since start: Date) -> Int {
+        Int((Date().timeIntervalSince(start) * 1000).rounded())
+    }
+
+    private static func durationText(_ seconds: TimeInterval) -> String {
+        let total = max(0, Int(seconds))
+        let hours = total / 3600
+        let minutes = (total % 3600) / 60
+        let secs = total % 60
+        if hours > 0 { return "\(hours)h\(minutes)m" }
+        if minutes > 0 { return "\(minutes)m\(secs)s" }
+        return "\(secs)s"
     }
 
     private func nearestVenues(
@@ -2619,8 +2883,9 @@ final class VenueLiveLocationEngine: NSObject, CLLocationManagerDelegate {
     }
 
     private func logPresence(_ message: String, level: String = "info") {
+        let date = Date()
         DispatchQueue.main.async {
-            DiagnosticLog.shared.append(category: "location", message: message, level: level)
+            DiagnosticLog.shared.append(category: "location", message: message, level: level, date: date)
         }
     }
 

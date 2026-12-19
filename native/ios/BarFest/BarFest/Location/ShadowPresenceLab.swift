@@ -51,7 +51,10 @@ final class ShadowPresenceLab: ObservableObject {
     private var venues: [VenueRecord] = []
     private var lastLocation: CLLocation?
     private var lastScored: [ScoredVenue] = []
-    private var lastRawLogAt: Date = .distantPast
+    /// Repeated "raw" lines: once per 60 s per nearest venue; an inside/outside change always logs.
+    private var lastRawLogAtByVenue: [String: Date] = [:]
+    private var lastRawInsideByVenue: [String: Bool] = [:]
+    private var lastRawVenue: String?
     private var timer: DispatchSourceTimer?
 
     private var truthMarkers: [TruthMarker] = []
@@ -240,7 +243,9 @@ final class ShadowPresenceLab: ObservableObject {
             self.stateD = DetectorState(id: "D circle")
             self.stateE = DetectorState(id: "E accuracy-aware")
             self.stateG = DetectorState(id: "G padded outline")
-            self.lastRawLogAt = .distantPast
+            self.lastRawLogAtByVenue.removeAll()
+            self.lastRawInsideByVenue.removeAll()
+            self.lastRawVenue = nil
             self.resetMetricsLocked()
             self.publishSummary()
             self.log("session reset")
@@ -915,8 +920,16 @@ final class ShadowPresenceLab: ObservableObject {
     private func maybeLogRaw(location: CLLocation, scored: [ScoredVenue]) {
         guard let nearest = scored.first, nearest.centerDistance <= 400 else { return }
         let now = Date()
-        guard now.timeIntervalSince(self.lastRawLogAt) >= 5 else { return }
-        self.lastRawLogAt = now
+        let venue = nearest.name
+        let stateChanged =
+            self.lastRawVenue != venue || self.lastRawInsideByVenue[venue] != nearest.inside
+        if !stateChanged, let last = self.lastRawLogAtByVenue[venue],
+           now.timeIntervalSince(last) < 60 {
+            return
+        }
+        self.lastRawVenue = venue
+        self.lastRawInsideByVenue[venue] = nearest.inside
+        self.lastRawLogAtByVenue[venue] = now
         let acc = location.horizontalAccuracy
         let accText = acc >= 0 ? "±\(Int(acc))m" : "±?"
         self.log(

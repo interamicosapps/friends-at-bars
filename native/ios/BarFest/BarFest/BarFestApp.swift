@@ -1,6 +1,7 @@
 import SwiftUI
 import CoreLocation
 import UIKit
+import UserNotifications
 
 @main
 struct BarFestApp: App {
@@ -8,9 +9,31 @@ struct BarFestApp: App {
     @StateObject private var testMode = TestModeStore.shared
 
     init() {
+        _ = DiagnosticLog.shared
+        Self.removeRetiredWaitNotifications()
         // Re-attach geofences / significant-location ASAP so a cold wake from a region
         // event can resume presence writes before the catalog finishes loading.
         VenueLiveLocationEngine.shared.restoreIfNeeded()
+    }
+
+    /// Clears leftovers from the retired wait-time notification. Never requests permission.
+    private static func removeRetiredWaitNotifications() {
+        let prefix = "barfest-wait-checkin-"
+        let center = UNUserNotificationCenter.current()
+        center.getPendingNotificationRequests { requests in
+            let ids = requests.map(\.identifier).filter { $0.hasPrefix(prefix) }
+            if !ids.isEmpty {
+                center.removePendingNotificationRequests(withIdentifiers: ids)
+            }
+        }
+        center.getDeliveredNotifications { notifications in
+            let ids = notifications.map(\.request.identifier).filter { $0.hasPrefix(prefix) }
+            if !ids.isEmpty {
+                center.removeDeliveredNotifications(withIdentifiers: ids)
+            }
+        }
+        UserDefaults.standard.removeObject(forKey: "barfest_wait_notif_last_venue")
+        UserDefaults.standard.removeObject(forKey: "barfest_wait_notif_permission_requested")
     }
 
     var body: some Scene {
@@ -451,47 +474,23 @@ final class AppModel: ObservableObject {
             venues: venuesInVisibleGeographies,
             onVenue: { [weak self] name in
                 Task { @MainActor in
-                    let previous = self?.lastVenueName
                     if let name {
                         self?.lastVenueName = name
                     }
-                    if let name, name != previous, UIApplication.shared.applicationState != .active {
-                        let reported = self?.myWaitMinutes(for: name) != nil
-                        WaitTimeNotificationManager.notifyCheckInIfNeeded(
-                            venueName: name,
-                            userAlreadyReported: reported
-                        )
-                    }
                     if name == nil, self?.proximityVenueNames.isEmpty == true {
                         self?.lastVenueName = nil
-                        WaitTimeNotificationManager.clearVenueTracking()
                     }
                 }
             },
             onProximity: { [weak self] candidates, primary, eligible in
                 Task { @MainActor in
                     guard let self else { return }
-                    let previousEligible = self.waitPromptEligible
                     self.proximityVenueNames = candidates
                     self.waitPromptEligible = eligible
                     if let primary {
                         self.lastVenueName = primary
                     } else if candidates.isEmpty {
                         self.lastVenueName = nil
-                    }
-                    if eligible, !previousEligible, let primary, UIApplication.shared.applicationState != .active {
-                        let reported = self.myWaitMinutes(for: primary) != nil
-                        WaitTimeNotificationManager.notifyCheckInIfNeeded(
-                            venueName: primary,
-                            userAlreadyReported: reported
-                        )
-                        DiagnosticLog.shared.append(
-                            category: "location",
-                            message: "wait prompt eligible primary=\(primary) candidates=\(candidates.count)"
-                        )
-                    }
-                    if candidates.isEmpty {
-                        WaitTimeNotificationManager.clearVenueTracking()
                     }
                 }
             },
